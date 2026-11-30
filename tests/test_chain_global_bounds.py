@@ -21,6 +21,14 @@ assert _SPEC is not None and _SPEC.loader is not None
 _MODULE = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(_MODULE)
 
+_HIGHS_SPEC = importlib.util.spec_from_file_location(
+    "refine_regional_global_bounds",
+    Path(__file__).parents[1] / "scripts/refine-regional-global-bounds.py",
+)
+assert _HIGHS_SPEC is not None and _HIGHS_SPEC.loader is not None
+_HIGHS_MODULE = importlib.util.module_from_spec(_HIGHS_SPEC)
+_HIGHS_SPEC.loader.exec_module(_HIGHS_MODULE)
+
 
 @pytest.fixture
 def env():
@@ -60,6 +68,17 @@ def test_global_gap_closes_around_known_full_domain_optimum(env):
     assert result["lower_bound"] <= 0.64 + 1e-7
     assert result["upper_bound"] >= 0.64 - 1e-7
     assert result["absolute_gap"] <= 1e-4
+    assert result["best_retained_violation"] <= 1e-7
+
+
+@pytest.mark.parametrize("route_baseline", [False, True])
+def test_highs_refinement_preserves_known_global_optimum(route_baseline):
+    regional = quadratic_problem(baseline=route_baseline)
+    seed = BundleMenu([0, 0.75, 0.75], [[0], [1], [1]])
+    result = _HIGHS_MODULE.HighsSpatialSearch(regional, [seed], seconds=10, gap=1e-4).run()
+    assert result["certified_to_requested_gap"]
+    assert result["lower_bound"] <= 0.64 + 1e-7
+    assert result["upper_bound"] >= 0.64 - 1e-7
     assert result["best_retained_violation"] <= 1e-7
 
 

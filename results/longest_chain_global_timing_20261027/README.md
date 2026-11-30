@@ -81,3 +81,59 @@ PYTHONPATH=src OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
   /opt/homebrew/Caskroom/miniforge/base/envs/maas-bundle/bin/python \
   scripts/benchmark-chain-global.py --seconds 20 --gap 0.001
 ```
+
+## Follow-up global bounds for the 14 completed regions (2026-11-30)
+
+The follow-up used the last constraint-generation call in each region of
+start 85. The HiGHS branch-and-bound implementation reused the saved
+assignments and retained choice constraints. It tightened the initial
+allowance ranges using valuation saturation and tightened the search box
+with LP bounds on menus that could improve the incumbent. Additional runs
+on calls 4, 7, 10 and 14 also tried adding original choice rows close to
+binding. Every reported lower-bound menu was checked against the full
+fixed-assignment region at feasibility tolerance `1e-7`. Each upper bound
+comes from a relaxation of that region. The bounds are numerical and use
+dual residual correction.
+
+All 14 intervals narrowed. The median interval width fell from
+`0.13903571` to `0.01545825`, using the earlier 60-second pilot as the
+baseline for call 41. For the **original SLSQP returns**, 6 of 14 regional
+profit losses are bounded by `0.01`, and 3 of 14 by `0.0001`. The largest
+verified gain over an original SLSQP return was `8.95e-7`. The tightening
+therefore came mainly from better upper bounds. These results concern
+global optima within individual fixed-assignment regions.
+
+| Region | Final NLP | Best feasible profit | Upper bound | Upper bound minus original SLSQP profit |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 4 | 14.2991512704 | 14.6862012704 | 0.3870499999 |
+| 2 | 7 | 14.6635585137 | 14.8561710277 | 0.1926125140 |
+| 3 | 10 | 14.7526654777 | 14.8668811237 | 0.1142158735 |
+| 4 | 14 | 14.7693863324 | 14.8526015039 | 0.0832160663 |
+| 5 | 17 | 14.8324169696 | 14.8475161814 | 0.0150992119 |
+| 6 | 20 | 14.9503770554 | 15.0089831824 | 0.0586061270 |
+| 7 | 23 | 15.0133055963 | 15.0190934760 | 0.0057878917 |
+| 8 | 25 | 15.0630379417 | 15.0712772645 | 0.0082393227 |
+| 9 | 27 | 15.0993323323 | 15.1075416731 | 0.0082093408 |
+| 10 | 28 | 15.1384951166 | 15.1618686577 | 0.0233737816 |
+| 11 | 32 | 15.1872505647 | 15.2030678626 | 0.0158172978 |
+| 12 | 34 | 15.2394684548 | 15.2395678316 | 0.0000995125 |
+| 13 | 38 | 15.2864949825 | 15.2865048471 | 0.0000102195 |
+| 14 | 41 | 15.3233805496 | 15.3233932429 | 0.0000127389 |
+
+The best feasible menu for call 38 is within `9.86e-6` of its regional
+upper bound. Its original SLSQP menu is within `1.02e-5`. For call 41,
+the original SLSQP loss bound improved from the 20-second result of
+`0.05287630` to `1.27e-5`.
+
+Run the follow-up from the repository root with the project environment
+active. The first pass used 120 seconds per call and a target gap of
+`0.001`. For subsequent runs, pass the relevant first-pass report through
+`--previous` and use a new output directory. The longer passes used up to
+210 seconds per call. Calls 38 and 41 also received a 180-second pass
+targeting `0.00001` after reaching `0.0001`.
+
+```powershell
+$env:PYTHONPATH = 'src'
+python scripts/refine-regional-global-bounds.py --output results/tmp/regional-bounds-first `
+    --calls 4 7 10 14 17 20 23 25 27 28 32 34 38 41 --seconds 120 --gap 0.001
+```
