@@ -118,24 +118,32 @@ class HighsSpatialSearch(_BASE.SpatialSearch):
         self.node_tightenings = 0
         self.record_root = record_root
         self.root_relaxation = None
+        self.single_threaded_lp = True
 
-    @staticmethod
-    def solve_lp(cost, matrix, limits, equalities, eq_rhs, low, high, deadline):
-        return linprog(
-            -cost,
+    def solve_lp(self, cost, matrix, limits, equalities, eq_rhs, low, high, deadline):
+        lp_arguments = dict(
             A_ub=matrix,
             b_ub=limits,
             A_eq=equalities,
             b_eq=eq_rhs,
             bounds=np.column_stack((low, high)),
             method="highs-ds",
-            options={
-                "threads": 1,
-                "time_limit": max(0.001, deadline - perf_counter()),
-                "primal_feasibility_tolerance": 1e-9,
-                "dual_feasibility_tolerance": 1e-9,
-            },
         )
+        options = {
+            "time_limit": max(0.001, deadline - perf_counter()),
+            "primal_feasibility_tolerance": 1e-9,
+            "dual_feasibility_tolerance": 1e-9,
+        }
+        if self.single_threaded_lp:
+            options["threads"] = 1
+        result = linprog(-cost, options=options, **lp_arguments)
+        # Another SciPy caller may have initialized HiGHS' process-wide thread pool.
+        if "threads" in options and result.status == 4 and perf_counter() < deadline:
+            self.single_threaded_lp = False
+            options.pop("threads")
+            options["time_limit"] = max(0.001, deadline - perf_counter())
+            result = linprog(-cost, options=options, **lp_arguments)
+        return result
 
     def solve_box(self, lo, hi, inherited_upper, deadline, *, tighten_node=True):
         if self.budget_polytope:
