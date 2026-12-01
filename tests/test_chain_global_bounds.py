@@ -1,14 +1,17 @@
 """Check full-domain bound logic against an analytically solvable NLP."""
 
 import importlib.util
+from dataclasses import replace
 from pathlib import Path
 
 import gurobipy as gp
 import numpy as np
 import pytest
+from scipy.optimize import brentq
 
 from maas_bundle.benchmarks.regional_ccp import solve_feasible_ccp
 from maas_bundle.design.boundary import ChoiceConstraintIndex, CriticalConstraintSet
+from maas_bundle.design.cost import CallableProvisionCost
 from maas_bundle.design.menu import BundleMenu
 from maas_bundle.design.problem import BundleDesignProblem
 from maas_bundle.design.regional import RestrictedRegionalProblem
@@ -108,6 +111,96 @@ def test_budget_vertices_include_new_edge_intersections():
     np.testing.assert_array_equal(
         vertices, [[0, 0, 2], [0, 1, 2], [0.5, 1, 2], [1, 0, 2], [1, 0.5, 2]]
     )
+
+
+@pytest.mark.parametrize("case", ["convex", "concave", "general", "general-affine"])
+def test_highs_nonlinear_cost_bounds_known_profit(case):
+    curvature = "general" if case == "general-affine" else case
+
+    def values(e):
+        x = e[:, 0]
+        if curvature == "convex":
+            return 0.2 * x + 0.1 * x**2
+        if curvature == "concave":
+            clipped = np.minimum(x, 4)
+            return 0.4 * clipped - 0.05 * clipped**2
+        return 0.4 * x - 0.1 * (1 - np.cos(x))
+
+    def gradients(e):
+        if curvature == "convex":
+            return 0.2 + 0.2 * e
+        if curvature == "concave":
+            return np.maximum(0, 0.4 - 0.1 * e)
+        return 0.4 - 0.1 * np.sin(e)
+
+    def lower_plane(lo, hi):
+        center = (lo + hi) / 2
+        slopes = gradients(center)
+        intercept = values(center) - (center * slopes).sum(axis=1) - 0.0125 * (hi - lo)[:, 0] ** 2
+        return intercept, slopes
+
+    regional = quadratic_problem()
+    cost = CallableProvisionCost(
+        1,
+        values,
+        gradients,
+        curvature=curvature,
+        nondecreasing=True,
+        box_affine_lower_bound=lower_plane if case == "general-affine" else None,
+    )
+    problem = replace(regional.problem, provision_cost=cost)
+    choices = [
+        (k.traveler, k.assigned_bundle, k.alternative_bundle) for k in regional.active_indices
+    ]
+    regional = _HIGHS._H.make_regional(problem, regional.assigned_bundles, choices)
+    allowance = {
+        "convex": 8 / 7,
+        "concave": 1.5,
+        "general": brentq(lambda x: 0.6 - 0.5 * x + 0.1 * np.sin(x), 0, 2),
+    }[curvature]
+    optimum = allowance - allowance**2 / 4 - values(np.array([[allowance]]))[0]
+    seed = BundleMenu([0, 0.75, 0.75], [[0], [1], [1]])
+    result = _HIGHS.HighsSpatialSearch(
+        regional,
+        [seed],
+        seconds=1 if case == "general" else 20,
+        gap=1e-3,
+        node_tightening=True,
+        budget_polytope=True,
+    ).run()
+    if case != "general":
+        assert result["certified_to_requested_gap"]
+    assert result["nodes"] > 0
+    assert result["lower_bound"] <= optimum + 1e-7
+    assert result["upper_bound"] >= optimum - 1e-7
+
+
+def test_budget_vertices_support_signed_cost_planes():
+    vertices = _HIGHS.budget_vertices(np.zeros(2), np.ones(2), np.array([1.0, -1.0]), 0.5)
+    np.testing.assert_array_equal(vertices, [[0, 0], [0, 1], [0.5, 0], [1, 0.5], [1, 1]])
+
+
+def test_nonmonotone_cost_can_make_allowance_above_valuation_saturation_optimal():
+    def values(e):
+        return np.sin(np.pi * e[:, 0] / 3) ** 2
+
+    regional = quadratic_problem()
+    problem = replace(
+        regional.problem,
+        allowance_upper_bounds=3.0,
+        provision_cost=CallableProvisionCost(
+            1, values, box_lower_bound=lambda lo, hi: np.minimum(values(lo), values(hi))
+        ),
+    )
+    choices = [
+        (k.traveler, k.assigned_bundle, k.alternative_bundle) for k in regional.active_indices
+    ]
+    regional = _HIGHS._H.make_regional(problem, regional.assigned_bundles, choices)
+    search = _HIGHS.HighsSpatialSearch(regional, [], seconds=5, gap=1e-3)
+    np.testing.assert_allclose(search.root_upper, 3)
+    result = search.run()
+    assert result["lower_bound"] >= 1 - 1e-3
+    assert result["upper_bound"] >= 1 - 1e-7
 
 
 def test_ccp_keeps_feasibility_and_profit_on_known_quadratic_region():

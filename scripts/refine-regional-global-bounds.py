@@ -9,6 +9,7 @@ import json
 import warnings
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import replace
 from itertools import product
 from pathlib import Path
 from time import perf_counter
@@ -16,6 +17,14 @@ from time import perf_counter
 import numpy as np
 from scipy.optimize import OptimizeWarning, linprog
 from scipy.sparse import csr_matrix, vstack
+
+from maas_bundle.design.cost import (
+    CallableProvisionCost,
+    checked_cost_gradients,
+    checked_cost_values,
+)
+from maas_bundle.design.primal import solve_fixed_assignment
+from maas_bundle.design.regional import ScipyRegionalSolver
 
 _SPEC = importlib.util.spec_from_file_location(
     "global_benchmark", Path(__file__).with_name("benchmark-chain-global.py")
@@ -29,6 +38,7 @@ VERIFICATION = Path("results/longest_trajectory_nlp_verification_20261027/verifi
 CACHE = "results/sioux_falls_five_modes/dual_vertices.npz"
 PROFIT_CUTOFF_PAD = 1e-7
 DOMAIN_BOUND_PAD = 2e-7
+COST_CASES = ("linear", "convex", "concave", "nonconvex")
 
 
 def corrected_upper(cost, matrix, rhs, equalities, eq_rhs, low, high, result):
@@ -49,21 +59,23 @@ def incumbent_cutoff(rows, rhs, objective, incumbent):
 
 
 def budget_vertices(lower, upper, costs, budget):
-    """Intersect a box with a positive linear cost cap before forming the envelope."""
+    """Vertices of a box intersected with one affine cost cut."""
     masks = np.array(list(product((False, True), repeat=len(lower))))
     corners = np.where(masks, upper, lower)
     values = corners @ costs
-    if budget >= values[-1]:
+    if budget >= values.max():
         return np.unique(corners, axis=0)
-    if budget < values[0]:
+    if budget < values.min():
         return np.empty((0, len(lower)))
 
     # One halfspace creates new vertices only at its intersections with edges.
     vertices = [corners[values <= budget]]
-    for j in np.flatnonzero(upper > lower):
+    for j in np.flatnonzero((upper > lower) & (costs != 0)):
         start = np.flatnonzero(~masks[:, j])
         end = start + 2 ** (len(lower) - j - 1)
-        crossing = start[(values[start] < budget) & (values[end] > budget)]
+        below = np.minimum(values[start], values[end]) < budget
+        above = np.maximum(values[start], values[end]) > budget
+        crossing = start[below & above]
         points = corners[crossing].copy()
         points[:, j] += (budget - values[crossing]) / costs[j]
         vertices.append(points)
@@ -90,35 +102,158 @@ class HighsSpatialSearch(_BASE.SpatialSearch):
         warnings.filterwarnings(
             "ignore", message="Unrecognized options detected.*threads", category=OptimizeWarning
         )
-        saturation = np.zeros_like(self.root_upper)
-        for i, b in self.keys:
-            oracle = self.p.route_oracles[i][b]
-            baseline = oracle.slopes[np.all(oracle.omega == 0, axis=1)]
-            if len(baseline) == 0:
-                saturation[b - 1] = np.inf
-                continue
-            # Above the cap a zero-usage dual piece beats every piece using
-            # this mode, for every demand in support and every other allowance.
-            difference = np.maximum(0, oracle.slopes - baseline.max())
-            ratios = np.divide(
-                difference[:, None],
-                oracle.omega,
-                out=np.zeros_like(oracle.omega),
-                where=oracle.omega > 0,
-            )
-            cap = self.p.demand_distributions[i].upper * ratios.max(axis=0) + PAD
-            saturation[b - 1] = np.maximum(saturation[b - 1], cap)
-        self.root_upper = np.minimum(self.root_upper, saturation)
+        if self.cost_kind == "linear":
+            self.root_upper = np.minimum(self.root_upper, self.saturation_caps())
         self.root_sweeps = 2
         self.node_tightening = node_tightening
         self.node_gap_limit = node_gap_limit
         self.budget_polytope = budget_polytope
         self.bundle_budgets = np.full(2, np.inf)
-        self.root_budgets_pending = budget_polytope
+        self.root_budgets_pending = budget_polytope and self.cost_kind in ("linear", "convex")
         self.node_tightenings = 0
         self.record_root = record_root
         self.root_relaxation = None
         self.single_threaded_lp = True
+
+    def saturation_caps(self):
+        saturation = np.zeros((2, self.m))
+        for i, b in self.keys:
+            oracle = self.p.route_oracles[i][b]
+            baseline = oracle.slopes[np.all(oracle.omega == 0, axis=1)]
+            demand_upper = getattr(self.p.demand_distributions[i], "upper", np.inf)
+            if len(baseline) == 0 or not np.isfinite(demand_upper):
+                saturation[b - 1] = np.inf
+                continue
+            # Above the cap a zero-usage dual piece dominates every piece using this mode.
+            differences = np.maximum(0, oracle.slopes - baseline.max())
+            ratios = np.divide(
+                differences[:, None],
+                oracle.omega,
+                out=np.zeros_like(oracle.omega),
+                where=oracle.omega > 0,
+            )
+            cap = demand_upper * ratios.max(axis=0) + PAD
+            saturation[b - 1] = np.maximum(saturation[b - 1], cap)
+        return saturation
+
+    def initialize_cost(self):
+        self.demand = self.regional.bundle_demand[1:]
+        self.provision_cost = self.p.provision_cost
+        if self.p.unit_allowance_cost is not None:
+            self.cost_kind = "linear"
+            super().initialize_cost()
+            return
+        self.cost_kind = getattr(self.provision_cost, "curvature", "general")
+        if self.cost_kind not in ("convex", "concave", "general"):
+            raise ValueError(
+                "Nonlinear provision cost curvature must be convex, concave or general"
+            )
+        self.cost_nondecreasing = getattr(self.provision_cost, "nondecreasing", False)
+        self.cost_box_bound = getattr(self.provision_cost, "box_lower_bound", None)
+        self.cost_box_plane = getattr(self.provision_cost, "box_affine_lower_bound", None)
+        if (
+            self.cost_kind == "convex"
+            and isinstance(self.provision_cost, CallableProvisionCost)
+            and self.provision_cost.gradient is None
+        ):
+            # Finite differences are useful for local searches, but do not certify supports.
+            self.cost_kind = "general"
+        self.domain_upper = self.p.allowance_upper_bounds.copy()
+        if self.cost_nondecreasing:
+            self.domain_upper = np.minimum(self.domain_upper, self.saturation_caps())
+        if not np.all(np.isfinite(self.domain_upper)):
+            raise ValueError(
+                "Nonlinear B&B needs finite allowance bounds, or nondecreasing cost "
+                "and finite route-value saturation caps"
+            )
+
+    def allowance_caps(self):
+        if self.cost_kind == "linear":
+            return super().allowance_caps()
+        return self.domain_upper.copy()
+
+    def weighted_cost(self, allowances):
+        inputs = allowances.view()
+        inputs.setflags(write=False)
+        return self.demand * checked_cost_values(self.provision_cost, inputs)
+
+    def bundle_cost_at(self, b, vertices):
+        allowances = np.zeros((2, self.m))
+        values = []
+        for vertex in vertices:
+            allowances[b] = vertex
+            values.append(self.weighted_cost(allowances)[b])
+        return np.asarray(values)
+
+    def cost_floor(self, lo, hi):
+        if self.cost_kind == "linear":
+            return (self.cost_coefficients * lo).sum(axis=1)
+        floor = self.weighted_cost(lo) if self.cost_nondecreasing else np.zeros(2)
+        if self.cost_box_bound is not None:
+            bounds = np.asarray(self.cost_box_bound(lo.copy(), hi.copy()), dtype=float)
+            if bounds.shape != (2,) or not np.all(np.isfinite(bounds)):
+                raise ValueError("box_lower_bound must return two finite per-subscriber bounds")
+            floor = np.maximum(floor, self.demand * bounds)
+        return np.maximum(0, floor - PAD)
+
+    def cost_support(self, point):
+        inputs = point.view()
+        inputs.setflags(write=False)
+        gradients = self.demand[:, None] * checked_cost_gradients(self.provision_cost, inputs)
+        intercepts = self.weighted_cost(point) - (point * gradients).sum(axis=1) - PAD
+        return intercepts, gradients
+
+    def box_cost_support(self, lo, hi):
+        if self.cost_kind != "general" or self.cost_box_plane is None:
+            return None
+        intercept, slopes = self.cost_box_plane(lo.copy(), hi.copy())
+        intercept, slopes = np.asarray(intercept, dtype=float), np.asarray(slopes, dtype=float)
+        if intercept.shape != (2,) or slopes.shape != lo.shape:
+            raise ValueError("box_affine_lower_bound must return shapes (B,) and (B, M)")
+        if not np.all(np.isfinite(intercept)) or not np.all(np.isfinite(slopes)):
+            raise ValueError("box_affine_lower_bound must return finite coefficients")
+        return self.demand * intercept - PAD, self.demand[:, None] * slopes
+
+    def tighten(self, lo, hi):
+        if self.cost_kind == "linear":
+            return super().tighten(lo, hi)
+        gross = self.regional.bundle_demand @ self.caps
+        return None if self.cost_floor(lo, hi).sum() > gross - self.best_value + PAD else hi
+
+    def clip_corners(self, lo, hi, corners, floor, box_plane):
+        gross = self.regional.bundle_demand @ self.caps
+        budgets = np.minimum(self.bundle_budgets, gross - self.best_value - floor[::-1])
+        budgets += DOMAIN_BOUND_PAD
+        if self.cost_kind == "linear":
+            return [
+                budget_vertices(lo[b], hi[b], self.cost_coefficients[b], budgets[b])
+                for b in range(2)
+            ]
+        if self.cost_kind == "convex":
+            intercept, slopes = self.cost_support(hi)
+        elif self.cost_kind == "concave":
+            widths = hi - lo
+            slopes = np.zeros_like(lo)
+            intercept = np.zeros(2)
+            for b in range(2):
+                axis_points = lo[b] + np.diag(widths[b])
+                base_cost = self.bundle_cost_at(b, [lo[b]])[0]
+                slopes[b] = np.divide(
+                    self.bundle_cost_at(b, axis_points) - base_cost,
+                    widths[b],
+                    out=np.zeros(self.m),
+                    where=widths[b] > 0,
+                )
+                # Valid on all vertices, hence valid throughout for concave K.
+                residuals = self.bundle_cost_at(b, corners[b]) - corners[b] @ slopes[b]
+                intercept[b] = residuals.min() - PAD
+        elif box_plane is not None:
+            intercept, slopes = box_plane
+        else:
+            return corners
+        return [
+            budget_vertices(lo[b], hi[b], slopes[b], budgets[b] - intercept[b]) for b in range(2)
+        ]
 
     def solve_lp(self, cost, matrix, limits, equalities, eq_rhs, low, high, deadline):
         lp_arguments = dict(
@@ -146,42 +281,63 @@ class HighsSpatialSearch(_BASE.SpatialSearch):
         return result
 
     def solve_box(self, lo, hi, inherited_upper, deadline, *, tighten_node=True):
+        corners = [np.array(list(product(*zip(lo[b], hi[b], strict=True)))) for b in range(2)]
+        floor = self.cost_floor(lo, hi)
+        box_plane = self.box_cost_support(lo, hi)
         if self.budget_polytope:
-            gross = self.regional.bundle_demand @ self.caps
-            minimum_cost = (self.cost_coefficients * lo).sum(axis=1)
-            budgets = np.minimum(self.bundle_budgets, gross - self.best_value - minimum_cost[::-1])
-            corners = [
-                budget_vertices(
-                    lo[b], hi[b], self.cost_coefficients[b], budgets[b] + DOMAIN_BOUND_PAD
-                )
-                for b in range(2)
-            ]
+            corners = self.clip_corners(lo, hi, corners, floor, box_plane)
             if any(len(vertices) == 0 for vertices in corners):
                 return self.best_value + PAD, (lo + hi) / 2, 1, self.travelers[0]
-        else:
-            corners = [np.array(list(product(*zip(lo[b], hi[b], strict=True)))) for b in range(2)]
+        vertex_cost = (
+            [self.bundle_cost_at(b, corners[b]) for b in range(2)]
+            if self.cost_kind in ("convex", "concave")
+            else []
+        )
         data = {key: [self.evaluate(*key, v) for v in corners[key[1] - 1]] for key in self.keys}
         eps = np.arange(2, 2 + 2 * self.m).reshape(2, self.m)
         offsets = np.cumsum([eps.max() + 1, *map(len, corners)])
         lam = [np.arange(offsets[b], offsets[b + 1]) for b in range(2)]
         size = sum(map(len, corners))
         g_index = {key: offsets[-1] + j for j, key in enumerate(self.lower_keys)}
-        width = offsets[-1] + len(g_index)
+        valuation_end = offsets[-1] + len(g_index)
+        cost_vars = (
+            np.arange(valuation_end, valuation_end + 2)
+            if self.cost_kind in ("convex", "general")
+            else np.empty(0, dtype=int)
+        )
+        width = valuation_end + len(cost_vars)
+        cost_ceiling = floor
+        if self.cost_kind == "convex":
+            cost_ceiling = np.maximum(floor, [values.max() + PAD for values in vertex_cost])
+        elif box_plane is not None:
+            intercept, slopes = box_plane
+            # A feasible lift can set the auxiliary cost to max(floor, plane).
+            plane_max = [intercept[b] + (corners[b] @ slopes[b]).max() for b in range(2)]
+            cost_ceiling = np.maximum(floor, np.asarray(plane_max) + PAD)
         low = np.r_[
             np.zeros(2),
             lo.ravel(),
             np.zeros(size),
             [self.minimum_g[key] for key in self.lower_keys],
+            floor[: len(cost_vars)],
         ]
         high = np.r_[
             self.caps[1:],
             hi.ravel(),
             np.ones(size),
             [self.g0[i] + PAD for i, _ in self.lower_keys],
+            cost_ceiling[: len(cost_vars)],
         ]
-        cost = np.zeros(width)
-        cost[:2] = self.regional.bundle_demand[1:]
-        cost[eps] = -self.cost_coefficients
+        cost_rows = np.zeros((2, width))
+        for b in range(2):
+            if self.cost_kind == "linear":
+                cost_rows[b, eps[b]] = self.cost_coefficients[b]
+            elif self.cost_kind == "concave":
+                cost_rows[b, lam[b]] = np.maximum(0, vertex_cost[b] - PAD)
+            else:
+                cost_rows[b, cost_vars[b]] = 1.0
+        cost = -cost_rows.sum(axis=0)
+        cost[:2] = self.demand
         equalities = np.zeros((2 * (1 + self.m), width))
         eq_rhs = np.zeros(len(equalities))
         for b in range(2):
@@ -221,6 +377,19 @@ class HighsSpatialSearch(_BASE.SpatialSearch):
             rows.append(row)
             rhs.append(-intercept)
 
+        def add_cost_planes(intercept, gradient):
+            for b in range(2):
+                row = np.zeros(width)
+                row[eps[b]] = gradient[b]
+                row[cost_vars[b]] = -1
+                rows.append(row)
+                rhs.append(-intercept[b])
+
+        if self.cost_kind == "convex":
+            for point in (lo, hi, np.clip(self.best_menu.allowances[1:], lo, hi)):
+                add_cost_planes(*self.cost_support(point))
+        if box_plane is not None:
+            add_cost_planes(*box_plane)
         for key in self.lower_keys:
             for intercept, grad in self.seed_planes[key] + [d[:2] for d in data[key]]:
                 add_plane(key, intercept, grad)
@@ -265,8 +434,7 @@ class HighsSpatialSearch(_BASE.SpatialSearch):
             for b in range(2):
                 if perf_counter() >= deadline:
                     break
-                unit = np.zeros(width)
-                unit[eps[b]] = self.cost_coefficients[b]
+                unit = cost_rows[b]
                 lp = self.solve_lp(unit, matrix, limits, equalities, eq_rhs, low, high, deadline)
                 if lp.success:
                     self.bundle_budgets[b] = corrected_upper(
@@ -315,6 +483,14 @@ class HighsSpatialSearch(_BASE.SpatialSearch):
                 intercept, grad, _, exact = self.evaluate(i, b, point[b - 1])
                 worst_lower = max(worst_lower, exact - result.x[g_index[key]])
                 add_plane(key, intercept, grad)
+            if self.cost_kind != "linear":
+                cost_error = self.weighted_cost(point) - cost_rows @ result.x
+                b = int(np.argmax(cost_error))
+                if cost_error[b] > max(1e-7, worst_score):
+                    branch_bundle, branch_traveler = b + 1, None
+                if self.cost_kind == "convex" and cost_error[b] > 1e-7:
+                    add_cost_planes(*self.cost_support(point))
+                    worst_lower = max(worst_lower, cost_error[b])
             if worst_lower < max(1e-6, 0.05 * worst_upper):
                 break
 
@@ -336,8 +512,10 @@ class HighsSpatialSearch(_BASE.SpatialSearch):
         ):
             matrix, limits = incumbent_cutoff(rows, rhs, cost, self.best_value)
             b = branch_bundle - 1
-            gradients = np.array([d[1] for d in data[branch_traveler, branch_bundle]])
-            scores = (hi[b] - lo[b]) * np.maximum(np.ptp(gradients, axis=0), 1e-8)
+            scores = hi[b] - lo[b]
+            if (branch_traveler, branch_bundle) in data:
+                gradients = np.array([d[1] for d in data[branch_traveler, branch_bundle]])
+                scores = scores * np.maximum(np.ptp(gradients, axis=0), 1e-8)
             lower, upper = lo.copy(), hi.copy()
             for j in np.argsort(-scores)[:2]:
                 unit = np.zeros(width)
@@ -379,6 +557,54 @@ class HighsSpatialSearch(_BASE.SpatialSearch):
 
 def restore(record):
     return _H._HELPERS.restore_menu(record)
+
+
+def benchmark_cost(problem, case):
+    """Change the supply cost while keeping every choice region fixed."""
+    if case == "linear":
+        return problem
+    if case not in COST_CASES:
+        raise ValueError(f"Unknown cost case {case}")
+    unit = problem.unit_allowance_cost
+
+    def values(allowances):
+        base = allowances @ unit
+        if case == "nonconvex":
+            return base + 0.25 * (1 - np.cos(base / 3))
+        adjustment = 0.25 * base * (base / (base + 10))
+        return base + adjustment if case == "convex" else base - adjustment
+
+    def gradient(allowances):
+        base = allowances @ unit
+        if case == "nonconvex":
+            slope = 1 + np.sin(base / 3) / 12
+        else:
+            marginal = 0.25 * (1 - (10 / (base + 10)) ** 2)
+            slope = 1 + marginal if case == "convex" else 1 - marginal
+        return slope[:, None] * unit
+
+    def nonconvex_lower_plane(lo, hi):
+        midpoint = (lo + hi) / 2
+        base = midpoint @ unit
+        width = (hi - lo) @ unit
+        slopes = gradient(midpoint)
+        # The second derivative in baseline cost is bounded below by -1/36.
+        tangent_at_midpoint = values(midpoint) - width**2 / 288
+        use_taylor = tangent_at_midpoint > base
+        intercept = tangent_at_midpoint - (slopes * midpoint).sum(axis=1)
+        return np.where(use_taylor, intercept, 0), np.where(use_taylor[:, None], slopes, unit)
+
+    return replace(
+        problem,
+        provision_cost=CallableProvisionCost(
+            problem.mode_count,
+            values,
+            gradient,
+            curvature=case if case in ("convex", "concave") else "general",
+            nondecreasing=True,
+            box_affine_lower_bound=nonconvex_lower_plane if case == "nonconvex" else None,
+        ),
+    )
 
 
 def separate_root_choices(full, retained, choices, seeds, gap, deadline, *, budget_polytope):
@@ -447,12 +673,15 @@ def run_one(
     node_gap_limit=np.inf,
     budget_polytope=False,
     separate_root=False,
+    cost_case="linear",
 ):
+    if previous is not None and previous.get("cost_case", "linear") != cost_case:
+        raise ValueError("Saved bounds belong to a different cost objective")
     historical = json.loads((SOURCE / "global_timing.json").read_text())
     baseline = historical["calls"][number - 1]
     trace = json.loads(Path(historical["source_trace"]).read_text())
     saved = trace["calls"][number - 1]
-    problem = _H.build_sioux_falls_problem(oracle_cache_path=CACHE)
+    problem = benchmark_cost(_H.build_sioux_falls_problem(oracle_cache_path=CACHE), cost_case)
     alpha = np.array(trace["regions"][saved["assignment_sha256"]]["assigned_bundles"])
     full = _H.make_regional(
         problem,
@@ -476,16 +705,38 @@ def run_one(
         ]
 
     old_lower, _ = max(feasible_profits(seeds[:2]), key=lambda x: x[0])
-    old_upper = baseline["upper_bound"]
-    if number == 41:
+    old_upper = baseline["upper_bound"] if cost_case == "linear" else None
+    if number == 41 and old_upper is not None:
         pilot = json.loads((SOURCE / "pilot_call_41_60s_v1.json").read_text())["calls"][0]
         old_upper = min(old_upper, pilot["upper_bound"])
     if previous is not None:
         seed = restore(previous["best_full_region_menu"])
         old_lower, _ = max(feasible_profits([*seeds[:2], seed]), key=lambda x: x[0])
         seeds.append(seed)
-        old_upper = min(old_upper, previous["upper"])
+        old_upper = previous["upper"] if old_upper is None else min(old_upper, previous["upper"])
     choices = {tuple(row) for row in saved["choice_constraints"]}
+    local_profit = local_seconds = None
+    if cost_case != "linear":
+        _, start_menu = max(feasible_profits(seeds), key=lambda item: item[0])
+        local_solver = ScipyRegionalSolver(
+            options={"maxiter": 500, "ftol": 1e-10},
+            feasibility_tolerance=1e-7,
+            check_kkt=False,
+            enable_fallback=False,
+            slsqp_restarts=1,
+        )
+        local = solve_fixed_assignment(
+            problem, start_menu, alpha, local_solver, violation_tolerance=1e-7, max_iterations=30
+        )
+        local_seconds = local.solve_time_seconds
+        choices.update(
+            (row.traveler, row.assigned_bundle, row.alternative_bundle)
+            for row in local.active_constraints
+        )
+        feasible_local = feasible_profits([local.menu])
+        if feasible_local:
+            local_profit = feasible_local[0][0]
+            seeds.append(local.menu)
     if extra_rows_per_pair:
         _, anchor = max(feasible_profits(seeds), key=lambda item: item[0])
         values = full.constraint_values(full.layout.pack(anchor))
@@ -520,14 +771,19 @@ def run_one(
     )
     result = search.run()
     lower, menu = max(feasible_profits([*seeds, restore(result["best_menu"])]), key=lambda x: x[0])
-    upper = min(old_upper, result["upper_bound"])
+    upper = result["upper_bound"] if old_upper is None else min(old_upper, result["upper_bound"])
     if upper < lower - 1e-7:
         raise ValueError(f"Conflicting bounds in call {number}: {lower} > {upper}")
     return {
         "call": number,
         "region": saved["region"],
+        "cost_case": cost_case,
+        "affine_cost_bound": getattr(problem.provision_cost, "box_affine_lower_bound", None)
+        is not None,
         "old_lower": old_lower,
         "old_upper": old_upper,
+        "local_profit": local_profit,
+        "local_seconds": local_seconds,
         "lower": lower,
         "upper": max(lower, upper),
         "gap": max(0.0, upper - lower),
@@ -553,6 +809,7 @@ def main():
     parser.add_argument("--node-gap-limit", type=float, help="only tighten nodes below this gap")
     parser.add_argument("--budget-polytope", action="store_true")
     parser.add_argument("--separate-root", action="store_true")
+    parser.add_argument("--cost-case", choices=COST_CASES, default="linear")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     path = args.output / "bounds.json"
@@ -560,7 +817,10 @@ def main():
         parser.error("use a new output directory to preserve existing results")
     previous = {}
     if args.previous is not None:
-        previous = {row["call"]: row for row in json.loads(args.previous.read_text())["calls"]}
+        report = json.loads(args.previous.read_text())
+        if report.get("cost_case", "linear") != args.cost_case:
+            parser.error("--previous must use the same cost case")
+        previous = {row["call"]: row for row in report["calls"]}
     records = []
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
         for future in as_completed(
@@ -576,6 +836,7 @@ def main():
                     node_gap_limit=np.inf if args.node_gap_limit is None else args.node_gap_limit,
                     budget_polytope=args.budget_polytope,
                     separate_root=args.separate_root,
+                    cost_case=args.cost_case,
                 )
                 for n in args.calls
             ]
@@ -587,6 +848,7 @@ def main():
                 path,
                 {
                     "seconds_per_call": args.seconds,
+                    "cost_case": args.cost_case,
                     "target_gap": args.gap,
                     "workers": args.workers,
                     "node_tightening": args.node_tightening,
@@ -596,7 +858,19 @@ def main():
                     "calls": records,
                 },
             )
-            names = ["call", "region", "old_lower", "old_upper", "lower", "upper", "gap", "seconds"]
+            names = [
+                "call",
+                "region",
+                "cost_case",
+                "old_lower",
+                "old_upper",
+                "local_profit",
+                "local_seconds",
+                "lower",
+                "upper",
+                "gap",
+                "seconds",
+            ]
             with (args.output / "bounds.csv").open("w", newline="") as stream:
                 writer = csv.DictWriter(stream, fieldnames=names, extrasaction="ignore")
                 writer.writeheader()

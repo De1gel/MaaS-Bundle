@@ -116,9 +116,7 @@ class SpatialSearch:
         self.cache = {}
         self.count_evaluations = 0
         self.seed_planes = {key: [] for key in self.lower_keys}
-        self.cost_coefficients = regional.bundle_demand[1:, None] * self.p.unit_allowance_cost
-        if not np.all(self.cost_coefficients > 0):
-            raise ValueError("Benchmark requires positive demand and unit cost in both bundles")
+        self.initialize_cost()
         self.best_value = 0.0
         self.best_menu = BundleMenu(np.zeros(3), np.zeros((3, self.m)))
         zero_x = regional.layout.pack(self.best_menu)
@@ -133,8 +131,7 @@ class SpatialSearch:
         # allowance corner, monotonic G is a lower bound throughout that box.
         # This strengthens C_b-C_a <= G_ia(0)-min G_ib, then the cost budget.
         for _ in range(4):
-            budget = regional.bundle_demand @ self.caps - self.best_value + PAD
-            upper_eps = np.minimum(budget / self.cost_coefficients, self.p.allowance_upper_bounds)
+            upper_eps = self.allowance_caps()
             for key in self.keys:
                 self.minimum_g[key] = max(
                     self.minimum_g[key], self.evaluate(*key, upper_eps[key[1] - 1])[3] - PAD
@@ -151,9 +148,20 @@ class SpatialSearch:
                     )
                 new_caps[1] = min(new_caps[1], new_caps[2])
             self.caps = new_caps
-        budget = regional.bundle_demand @ self.caps - self.best_value + PAD
         self.root_lower = np.zeros((2, self.m))
-        self.root_upper = np.minimum(budget / self.cost_coefficients, self.p.allowance_upper_bounds)
+        self.root_upper = self.allowance_caps()
+
+    def initialize_cost(self):
+        unit_cost = self.p.unit_allowance_cost
+        if unit_cost is None:
+            raise ValueError("The Gurobi benchmark requires linear cost. Use the HiGHS runner.")
+        self.cost_coefficients = self.regional.bundle_demand[1:, None] * unit_cost
+        if not np.all(self.cost_coefficients > 0):
+            raise ValueError("Benchmark requires positive demand and unit cost in both bundles")
+
+    def allowance_caps(self):
+        budget = self.regional.bundle_demand @ self.caps - self.best_value + PAD
+        return np.minimum(budget / self.cost_coefficients, self.p.allowance_upper_bounds)
 
     def evaluate(self, i, b, allowance):
         allowance = np.asarray(allowance, dtype=float)
@@ -300,13 +308,16 @@ class SpatialSearch:
                 retired = max(retired, bound)
             else:
                 widths = hi[bundle - 1] - lo[bundle - 1]
-                grads = np.array(
-                    [
-                        self.evaluate(traveler, bundle, v)[1]
-                        for v in product(*zip(lo[bundle - 1], hi[bundle - 1], strict=True))
-                    ]
-                )
-                variation = np.ptp(grads, axis=0)
+                if traveler is None:
+                    variation = np.ones_like(widths)
+                else:
+                    grads = np.array(
+                        [
+                            self.evaluate(traveler, bundle, v)[1]
+                            for v in product(*zip(lo[bundle - 1], hi[bundle - 1], strict=True))
+                        ]
+                    )
+                    variation = np.ptp(grads, axis=0)
                 fraction = np.divide(
                     point[bundle - 1] - lo[bundle - 1],
                     widths,

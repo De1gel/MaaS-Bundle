@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Literal, Protocol
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
@@ -72,11 +72,25 @@ class CallableProvisionCost:
     Smooth functions work with the existing NLP adapters. Piecewise or
     discontinuous functions can be evaluated, but numerical derivatives do not
     provide smooth-solver convergence or local-optimality guarantees at kinks.
+
+    The optional shape declarations are contracts for global bounding.
+    `nondecreasing` applies in every allowance coordinate for each bundle.
+    `box_lower_bound(lo, hi)`, if provided, must return a valid per-subscriber
+    lower bound for each bundle over its entire box.
+    `box_affine_lower_bound(lo, hi)` returns intercepts of shape (B,) and slopes
+    of shape (B, M), each bounding the corresponding cost below on its box.
+    A convex B&B cost uses the explicit gradient as a globally valid subgradient.
     """
 
     mode_count: int
     value: Callable[[NDArray[np.float64]], ArrayLike]
     gradient: Callable[[NDArray[np.float64]], ArrayLike] | None = None
+    curvature: Literal["general", "convex", "concave"] = "general"
+    nondecreasing: bool = False
+    box_lower_bound: Callable[[NDArray[np.float64], NDArray[np.float64]], ArrayLike] | None = None
+    box_affine_lower_bound: (
+        Callable[[NDArray[np.float64], NDArray[np.float64]], tuple[ArrayLike, ArrayLike]] | None
+    ) = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.mode_count, (int, np.integer)) or self.mode_count <= 0:
@@ -85,6 +99,12 @@ class CallableProvisionCost:
             raise TypeError("value must be callable")
         if self.gradient is not None and not callable(self.gradient):
             raise TypeError("gradient must be callable or None")
+        if self.curvature not in ("general", "convex", "concave"):
+            raise ValueError("curvature must be general, convex or concave")
+        if self.box_lower_bound is not None and not callable(self.box_lower_bound):
+            raise TypeError("box_lower_bound must be callable or None")
+        if self.box_affine_lower_bound is not None and not callable(self.box_affine_lower_bound):
+            raise TypeError("box_affine_lower_bound must be callable or None")
 
     def values(self, allowances: NDArray[np.float64]) -> ArrayLike:
         return self.value(allowances)
