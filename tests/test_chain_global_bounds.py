@@ -22,6 +22,14 @@ assert _SPEC is not None and _SPEC.loader is not None
 _MODULE = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(_MODULE)
 
+_HIGHS_SPEC = importlib.util.spec_from_file_location(
+    "regional_bound_refinement",
+    Path(__file__).parents[1] / "scripts/refine-regional-global-bounds.py",
+)
+assert _HIGHS_SPEC is not None and _HIGHS_SPEC.loader is not None
+_HIGHS = importlib.util.module_from_spec(_HIGHS_SPEC)
+_HIGHS_SPEC.loader.exec_module(_HIGHS)
+
 
 @pytest.fixture
 def env():
@@ -65,6 +73,41 @@ def test_global_gap_closes_around_known_full_domain_optimum(env):
     assert result["upper_bound"] >= 0.64 - 1e-7
     assert result["absolute_gap"] <= 1e-4
     assert result["best_retained_violation"] <= 1e-7
+
+
+@pytest.mark.parametrize("baseline", [False, True])
+@pytest.mark.parametrize(
+    ("node_tightening", "budget_polytope"), [(False, False), (True, False), (True, True)]
+)
+def test_highs_refinement_preserves_known_global_optimum(
+    baseline, node_tightening, budget_polytope
+):
+    regional = quadratic_problem(baseline=baseline)
+    seed = BundleMenu([0, 0.75, 0.75], [[0], [1], [1]])
+    result = _HIGHS.HighsSpatialSearch(
+        regional,
+        [seed],
+        seconds=10,
+        gap=1e-4,
+        node_tightening=node_tightening,
+        budget_polytope=budget_polytope,
+    ).run()
+    assert result["certified_to_requested_gap"]
+    assert result["lower_bound"] <= 0.64 + 1e-7
+    assert result["upper_bound"] >= 0.64 - 1e-7
+    assert result["best_retained_violation"] <= 1e-7
+
+
+def test_budget_vertices_include_new_edge_intersections():
+    vertices = _HIGHS.budget_vertices(
+        np.array([0.0, 0.0, 2.0]),
+        np.array([1.0, 1.0, 2.0]),
+        np.array([1.0, 1.0, 1.0]),
+        3.5,
+    )
+    np.testing.assert_array_equal(
+        vertices, [[0, 0, 2], [0, 1, 2], [0.5, 1, 2], [1, 0, 2], [1, 0.5, 2]]
+    )
 
 
 def test_ccp_keeps_feasibility_and_profit_on_known_quadratic_region():
