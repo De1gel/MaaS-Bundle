@@ -14,35 +14,15 @@ from pathlib import Path
 from time import perf_counter
 
 import numpy as np
-from scipy.optimize import linprog
 
+from maas_bundle.benchmarks.regional_ccp import solve_feasible_ccp
+from maas_bundle.design.boundary import ChoiceConstraintIndex, CriticalConstraintSet
 from maas_bundle.design.menu import BundleMenu
-from maas_bundle.design.regional import MenuVariableLayout
+from maas_bundle.design.regional import MenuVariableLayout, RestrictedRegionalProblem
 from maas_bundle.examples.sioux_falls import (
     build_sioux_falls_problem,
     initial_sioux_falls_menu,
 )
-
-
-def convex_choice_oracle(problem, ii, aa, bb, price_matrix, anchor_grad, intercept, query):
-    """Return exact convex/original residuals and a convex subgradient matrix."""
-    v = problem.evaluate_valuations(query)
-    g = -v.expected_omega
-    alt_affine = intercept + np.sum(anchor_grad[ii, aa] * query.allowances[aa], axis=1)
-    residual = query.prices[bb] - query.prices[aa] + v.route_values[ii, bb] - alt_affine
-    original = query.prices[bb] - query.prices[aa] + v.route_values[ii, bb] - v.route_values[ii, aa]
-    matrix = price_matrix.copy()
-    row = np.arange(len(ii))
-    mask_b, mask_a = bb > 0, aa > 0
-    designed, modes = problem.bundle_count - 1, problem.mode_count
-    for mode in range(modes):
-        matrix[row[mask_b], designed + (bb[mask_b] - 1) * modes + mode] += g[
-            ii[mask_b], bb[mask_b], mode
-        ]
-        matrix[row[mask_a], designed + (aa[mask_a] - 1) * modes + mode] -= anchor_grad[
-            ii[mask_a], aa[mask_a], mode
-        ]
-    return residual, original, matrix
 
 
 def main() -> None:
@@ -140,6 +120,15 @@ def main() -> None:
     report["nonconvex_choice_counterexample"] = counterexample
     save()
 
+    def record_step(run, candidate, entry):
+        run["history"].append(entry)
+        run["final_prices"] = candidate.prices.tolist()
+        run["final_allowances"] = candidate.allowances.tolist()
+        run["final_fixed_assignment_profit"] = entry["fixed_assignment_profit"]
+        run["elapsed_seconds"] = entry["elapsed_seconds"]
+        print(json.dumps({"start": run["start"], **entry}), flush=True)
+        save()
+
     for start in range(args.starts):
         if start == 0:
             menu = initial
@@ -152,120 +141,42 @@ def main() -> None:
         started = perf_counter()
         assignment = problem.evaluate_assignment(menu, choice_tolerance=1e-9)
         alpha = assignment.bundle_indices
-        demand = assignment.bundle_demand
-        # Linear minimization objective is minus the fixed-assignment profit.
-        objective = np.concatenate(
-            (
-                -demand[1:],
-                (demand[1:, None] * problem.unit_allowance_cost).reshape(-1),
+        critical = CriticalConstraintSet(alpha, problem.bundle_count)
+        ii, aa = np.where(np.arange(problem.bundle_count)[None, :] != alpha[:, None])
+        critical.add_all(
+            tuple(
+                ChoiceConstraintIndex(int(i), int(alpha[i]), int(a))
+                for i, a in zip(ii, aa, strict=True)
             )
         )
-        ii, aa = np.where(np.arange(problem.bundle_count)[None, :] != alpha[:, None])
-        bb = alpha[ii]
-        count = len(ii)
-        row = np.arange(count)
-        designed = problem.bundle_count - 1
-        modes = problem.mode_count
-        pmat = np.zeros((count, layout.variable_count))
-        mask_b, mask_a = bb > 0, aa > 0
-        pmat[row[mask_b], bb[mask_b] - 1] += 1
-        pmat[row[mask_a], aa[mask_a] - 1] -= 1
-        order = np.zeros((max(designed - 1, 0), layout.variable_count))
-        for b in range(designed - 1):
-            order[b, b], order[b, b + 1] = 1, -1
+        regional = RestrictedRegionalProblem(problem, critical)
         run = {
             "start": start + 1,
             "initial_fixed_assignment_profit": assignment.total_profit,
-            "choice_constraint_count": count,
+            "choice_constraint_count": len(ii),
             "initial_prices": menu.prices.tolist(),
             "initial_allowances": menu.allowances.tolist(),
             "history": [],
             "status": "outer_iteration_limit",
         }
         report["runs"].append(run)
-        for outer in range(args.outer_iterations):
-            anchor = menu
-            x0 = layout.pack(anchor)
-            v0 = problem.evaluate_valuations(anchor)
-            g0 = -v0.expected_omega
-            alternative_intercept = v0.route_values[ii, aa] - np.sum(
-                g0[ii, aa] * anchor.allowances[aa], axis=1
-            )
-
-            evaluate = partial(
-                convex_choice_oracle, problem, ii, aa, bb, pmat, g0, alternative_intercept
-            )
-
-            residual, original, matrix = evaluate(anchor)
-            assert np.max(original) <= 1e-8, "entry menu violates the original region"
-            cuts = [order, matrix]
-            rhs = [np.zeros(len(order)), matrix @ x0 - residual]
-            radius = np.concatenate(
-                (np.full(designed, 100.0), np.full(designed * modes, args.radius))
-            )
-            bounds = list(zip(np.maximum(0, x0 - radius), x0 + radius, strict=True))
-            inner_success = False
-            for inner in range(args.cut_iterations):
-                lp_solves = inner + 1
-                lp = linprog(
-                    objective,
-                    A_ub=np.vstack(cuts),
-                    b_ub=np.concatenate(rhs),
-                    bounds=bounds,
-                    method="highs",
-                    options={
-                        "primal_feasibility_tolerance": 1e-9,
-                        "dual_feasibility_tolerance": 1e-9,
-                    },
-                )
-                if not lp.success:
-                    run["status"] = "lp_failed"
-                    run["lp_message"] = lp.message
-                    break
-                assert np.min(lp.x) >= -1e-8, "LP nonnegativity violation exceeds tolerance"
-                query_vector = np.maximum(lp.x, 0.0)
-                query = layout.unpack(query_vector)
-                residual, original, matrix = evaluate(query)
-                if np.max(residual) <= 1e-8:
-                    inner_success = True
-                    break
-                violated = residual > 1e-8
-                cuts.append(matrix[violated])
-                rhs.append(matrix[violated] @ query_vector - residual[violated])
-            if not inner_success:
-                if run["status"] != "lp_failed":
-                    run["status"] = "cut_iteration_limit"
-                break
-            profit = float(-objective @ query_vector)
-            previous = float(-objective @ x0)
-            assert profit >= previous - 1e-7, "profit decreased"
-            assert np.max(original) <= 1e-8, "full original region check failed"
-            # The LP is an outer relaxation of the convex inner approximation.
-            # A feasible LP optimum therefore certifies its objective to the
-            # stated constraint tolerance (not exact arithmetic feasibility).
-            entry = {
-                "iteration": outer + 1,
-                "fixed_assignment_profit": profit,
-                "improvement": profit - previous,
-                "lp_solves": lp_solves,
-                "lp_upper_minus_candidate_profit": float(-lp.fun - profit),
-                "lp_cut_count": sum(len(c) for c in cuts),
-                "convex_subproblem_violation": max(0.0, float(np.max(residual))),
-                "original_choice_violation": max(0.0, float(np.max(original))),
-                "step_inf_norm": float(np.max(np.abs(query_vector - x0))),
-                "elapsed_seconds": perf_counter() - started,
-            }
-            run["history"].append(entry)
-            menu = query
-            run["final_prices"] = menu.prices.tolist()
-            run["final_allowances"] = menu.allowances.tolist()
-            run["final_fixed_assignment_profit"] = profit
-            run["elapsed_seconds"] = perf_counter() - started
-            print(json.dumps({"start": start + 1, **entry}), flush=True)
-            save()
-            if profit - previous <= 1e-6:
-                run["status"] = "small_improvement; not a local-optimality certificate"
-                break
+        result = solve_feasible_ccp(
+            regional,
+            menu,
+            outer_iterations=args.outer_iterations,
+            cut_iterations=args.cut_iterations,
+            allowance_step_radius=args.radius,
+            entry_tolerance=1e-8,
+            on_step=partial(record_step, run),
+        )
+        run["status"] = (
+            "small_improvement; not a local-optimality certificate"
+            if result.status == "small_improvement"
+            else result.status
+        )
+        run["final_prices"] = result.menu.prices.tolist()
+        run["final_allowances"] = result.menu.allowances.tolist()
+        run["final_fixed_assignment_profit"] = regional.profit(layout.pack(result.menu))
         run["elapsed_seconds"] = perf_counter() - started
         save()
     print(

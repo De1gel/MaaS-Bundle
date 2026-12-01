@@ -7,6 +7,7 @@ import gurobipy as gp
 import numpy as np
 import pytest
 
+from maas_bundle.benchmarks.regional_ccp import solve_feasible_ccp
 from maas_bundle.design.boundary import ChoiceConstraintIndex, CriticalConstraintSet
 from maas_bundle.design.menu import BundleMenu
 from maas_bundle.design.problem import BundleDesignProblem
@@ -30,7 +31,7 @@ def env():
         yield environment
 
 
-def quadratic_problem(*, baseline=False):
+def quadratic_problem(*, baseline=False, participation_only=False):
     # G(e)=E[max(mu-e,0)]=(2-e)^2/4 for e in [0,2], mu~U[0,2].
     # Profit max is attained at both allowances=1.6, both prices=.96:
     # max_e 1-G(e)-.2e = .64. Larger e>=2 only increases provision cost.
@@ -45,7 +46,10 @@ def quadratic_problem(*, baseline=False):
     critical = CriticalConstraintSet(np.array([1, 2]), 3)
     critical.add_all(
         tuple(
-            ChoiceConstraintIndex(i, b, a) for i, b in enumerate([1, 2]) for a in range(3) if a != b
+            ChoiceConstraintIndex(i, b, a)
+            for i, b in enumerate([1, 2])
+            for a in range(3)
+            if a != b and (not participation_only or a == 0)
         )
     )
     return RestrictedRegionalProblem(p, critical)
@@ -61,6 +65,43 @@ def test_global_gap_closes_around_known_full_domain_optimum(env):
     assert result["upper_bound"] >= 0.64 - 1e-7
     assert result["absolute_gap"] <= 1e-4
     assert result["best_retained_violation"] <= 1e-7
+
+
+def test_ccp_keeps_feasibility_and_profit_on_known_quadratic_region():
+    regional = quadratic_problem()
+    seed = BundleMenu([0, 0.75, 0.75], [[0], [1], [1]])
+    result = solve_feasible_ccp(regional, seed, outer_iterations=3)
+    profits = [regional.profit(regional.layout.pack(seed))]
+    profits.extend(step["fixed_assignment_profit"] for step in result.history)
+    assert result.status == "outer_iteration_limit"
+    assert result.lp_solves >= len(result.history) == 3
+    assert np.all(np.diff(profits) >= 0)
+    assert all(step["original_choice_violation"] <= 1e-8 for step in result.history)
+    assert profits[0] < regional.profit(regional.layout.pack(result.menu)) <= 0.64 + 1e-8
+
+
+def test_ccp_reaches_known_profit_when_only_participation_constraints_remain():
+    regional = quadratic_problem(participation_only=True)
+    seed = BundleMenu([0, 0.75, 0.75], [[0], [1], [1]])
+    result = solve_feasible_ccp(regional, seed)
+    assert result.status == "small_improvement"
+    x = regional.layout.pack(result.menu)
+    assert regional.maximum_constraint_violation(x) <= 1e-8
+    assert regional.profit(x) == pytest.approx(0.64, abs=2e-7)
+
+
+def test_ccp_retains_entry_on_time_limit_and_reports_infeasible_entry():
+    regional = quadratic_problem()
+    seed = BundleMenu([0, 0.75, 0.75], [[0], [1], [1]])
+    stopped = solve_feasible_ccp(regional, seed, time_limit=0)
+    assert stopped.status == "time_limit"
+    assert stopped.menu is seed
+    assert stopped.lp_solves == 0
+
+    infeasible = BundleMenu([0, 1, 1], [[0], [1], [1]])
+    rejected = solve_feasible_ccp(regional, infeasible)
+    assert rejected.status == "infeasible_entry"
+    assert rejected.lp_solves == 0
 
 
 def test_time_limit_preserves_unsearched_domain_upper_bound(env):
