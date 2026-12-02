@@ -167,12 +167,30 @@ def test_highs_nonlinear_cost_bounds_known_profit(case):
         gap=1e-3,
         node_tightening=True,
         budget_polytope=True,
+        linear_reference=(np.array([0.2]), 0.6400001) if case == "general-affine" else None,
     ).run()
     if case != "general":
         assert result["certified_to_requested_gap"]
     assert result["nodes"] > 0
     assert result["lower_bound"] <= optimum + 1e-7
     assert result["upper_bound"] >= optimum - 1e-7
+    if case != "general":
+        # With participation only, the convex inner constraints have no
+        # opposing ties that force a CCP step to stay near its anchor.
+        ccp_region = _HIGHS._H.make_regional(
+            problem, regional.assigned_bundles, [row for row in choices if row[2] == 0]
+        )
+        ccp = solve_feasible_ccp(
+            ccp_region,
+            seed,
+            cost_hessian_upper=np.array([[0.1]]) if curvature == "general" else None,
+            improvement_tolerance=1e-7,
+        )
+        ccp_vector = ccp_region.layout.pack(ccp.menu)
+        assert ccp.history
+        assert ccp_region.maximum_constraint_violation(ccp_vector) <= 1e-7
+        assert np.min([step["improvement"] for step in ccp.history]) >= 0
+        assert optimum - 1e-3 <= ccp_region.profit(ccp_vector) <= optimum + 1e-7
 
 
 def test_budget_vertices_support_signed_cost_planes():

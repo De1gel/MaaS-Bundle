@@ -102,6 +102,123 @@ def build_piecewise_phi(
 
     intercepts = -(vertices[:, 1:] @ allowance_array)
     unique_lines = _best_line_per_slope(vertices, intercepts, tolerance=tolerance)
+    return _assemble_phi(unique_lines, domain_start, tolerance)
+
+
+@dataclass(frozen=True)
+class PreparedVertices:
+    """Allowance-independent grouping of sorted dual vertices by slope.
+
+    ``regular`` is false when slopes closer than the tolerance span more than
+    one tolerance, where grouping depends on the allowance. Such vertex sets
+    always use the sequential reference construction.
+    """
+
+    vertices: NDArray[np.float64]
+    slopes: NDArray[np.float64]
+    omega: NDArray[np.float64]
+    group_starts: NDArray[np.int64]
+    group_of_vertex: NDArray[np.int64]
+    vertex_index: NDArray[np.int64]
+    tolerance: float
+    regular: bool
+
+
+def prepare_sorted_vertices(
+    sorted_vertices: NDArray[np.float64], *, tolerance: float = 1e-12
+) -> PreparedVertices:
+    """Precompute the equal-slope groups of validated, slope-sorted vertices."""
+
+    slopes = np.ascontiguousarray(sorted_vertices[:, 0])
+    starts = np.r_[0, np.flatnonzero(np.diff(slopes) > tolerance) + 1].astype(np.int64)
+    ends = np.r_[starts[1:], slopes.size]
+    arrays = (
+        slopes,
+        np.ascontiguousarray(sorted_vertices[:, 1:]),
+        starts,
+        np.repeat(np.arange(starts.size), ends - starts),
+        np.arange(slopes.size),
+    )
+    for array in arrays:
+        array.setflags(write=False)
+    return PreparedVertices(
+        sorted_vertices,
+        *arrays,
+        tolerance=tolerance,
+        regular=bool(np.all(slopes[ends - 1] - slopes[starts] <= tolerance)),
+    )
+
+
+def build_prepared_phi(
+    prepared: PreparedVertices,
+    allowance: NDArray[np.float64],
+    *,
+    domain_start: float = 0.0,
+    valid_interval: tuple[float, float] | None = None,
+) -> PiecewiseLinearFunction:
+    """Build the envelope of prepared vertices for a validated allowance.
+
+    With ``valid_interval=(lower, upper)`` the result equals the envelope on
+    that closed interval only. Lines that are active solely outside it are
+    skipped, so values elsewhere on the half-line can be too small.
+    """
+
+    tolerance = prepared.tolerance
+    intercepts = -(prepared.omega @ allowance)
+    lines = None
+    if prepared.regular:
+        lines = _grouped_best_lines(prepared, intercepts, valid_interval)
+    if lines is None:
+        lines = _best_line_per_slope(prepared.vertices, intercepts, tolerance=tolerance)
+    return _assemble_phi(lines, domain_start, tolerance)
+
+
+def _grouped_best_lines(
+    prepared: PreparedVertices,
+    intercepts: NDArray[np.float64],
+    valid_interval: tuple[float, float] | None,
+) -> list[tuple[float, float, int]] | None:
+    """Vectorized ``_best_line_per_slope``; None when its tie order is unclear."""
+
+    tolerance = prepared.tolerance
+    starts, group, index = prepared.group_starts, prepared.group_of_vertex, prepared.vertex_index
+    best = np.maximum.reduceat(intercepts, starts)[group]
+    chosen = np.minimum.reduceat(
+        np.where(intercepts >= best - tolerance, index, index.size), starts
+    )
+    # The sequential rule keeps the first line that later lines do not beat by
+    # more than the tolerance. An earlier line within one tolerance below the
+    # chosen one could have blocked it, so let the reference loop decide.
+    if np.any((index < chosen[group]) & (intercepts >= intercepts[chosen][group] - tolerance)):
+        return None
+    slopes, intercepts = prepared.slopes[chosen], intercepts[chosen]
+    first, last = 0, chosen.size - 1
+    if valid_interval is not None:
+        # Active slopes increase with mu. Every line of the envelope on the
+        # interval lies between the lowest-slope maximizer at its lower end
+        # and the highest-slope maximizer at its upper end. The slack only
+        # keeps extra lines.
+        lower, upper = valid_interval
+        at_lower = slopes * lower + intercepts
+        at_upper = slopes * upper + intercepts
+        peak_lower, peak_upper = at_lower.max(), at_upper.max()
+        first = int(np.argmax(at_lower >= peak_lower - 1e-9 * (1.0 + abs(peak_lower))))
+        last = last - int(np.argmax(at_upper[::-1] >= peak_upper - 1e-9 * (1.0 + abs(peak_upper))))
+        if last < first:
+            first, last = 0, chosen.size - 1
+    return list(
+        zip(
+            slopes[first : last + 1].tolist(),
+            intercepts[first : last + 1].tolist(),
+            chosen[first : last + 1].tolist(),
+            strict=True,
+        )
+    )
+
+
+def _assemble_phi(
+    unique_lines: list[tuple[float, float, int]], domain_start: float, tolerance: float
+) -> PiecewiseLinearFunction:
     hull = _build_upper_hull(unique_lines, tolerance=tolerance)
 
     starts = np.asarray([line[3] for line in hull])

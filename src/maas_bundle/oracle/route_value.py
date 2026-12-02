@@ -15,6 +15,8 @@ from maas_bundle.oracle.dual_polytope import (
 from maas_bundle.oracle.piecewise_linear import (
     PiecewiseLinearFunction,
     build_piecewise_phi,
+    build_prepared_phi,
+    prepare_sorted_vertices,
     sort_dual_vertices,
 )
 
@@ -69,6 +71,8 @@ class RouteValueOracle:
         """Enforce the sorted, immutable vertex-cache invariant."""
 
         object.__setattr__(self, "vertices", sort_dual_vertices(self.vertices))
+        # Derived from vertices only, so equality and repr stay field-based.
+        object.__setattr__(self, "_prepared", prepare_sorted_vertices(self.vertices))
 
     @property
     def vertex_count(self) -> int:
@@ -100,14 +104,36 @@ class RouteValueOracle:
         *,
         domain_start: float = 0.0,
         tolerance: float = 1e-12,
+        valid_interval: tuple[float, float] | None = None,
     ) -> PiecewiseLinearFunction:
-        """Return the complete piecewise-linear value function for an allowance."""
+        """Return the piecewise-linear value function for an allowance.
 
-        return build_piecewise_phi(
-            self.vertices,
-            allowance,
-            domain_start=domain_start,
-            tolerance=tolerance,
+        The function is complete on the half-line by default. Passing
+        ``valid_interval=(lower, upper)`` asks only for the envelope on that
+        closed interval, which is all an expectation over a distribution
+        supported there needs; values outside it are then not meaningful.
+        """
+
+        prepared = self._prepared
+        if tolerance != prepared.tolerance or not np.isfinite(domain_start) or domain_start < 0:
+            # Uncommon arguments keep the fully validating reference builder.
+            return build_piecewise_phi(
+                self.vertices, allowance, domain_start=domain_start, tolerance=tolerance
+            )
+        allowance_array = np.asarray(allowance, dtype=float)
+        if allowance_array.shape != (self.mode_count,):
+            msg = f"allowance must have shape ({self.mode_count},), got {allowance_array.shape}"
+            raise ValueError(msg)
+        if not np.all((allowance_array >= 0) & (allowance_array != np.inf)):
+            if not np.all(np.isfinite(allowance_array)):
+                raise ValueError("allowance must contain only finite values")
+            raise ValueError("allowance must be nonnegative")
+        if valid_interval is not None:
+            lower, upper = valid_interval
+            if not domain_start <= lower <= upper < np.inf:
+                raise ValueError("valid_interval must be finite, ordered and inside the domain")
+        return build_prepared_phi(
+            prepared, allowance_array, domain_start=domain_start, valid_interval=valid_interval
         )
 
     def value(
@@ -152,7 +178,10 @@ class RouteValueOracle:
         if probability_tolerance < 0:
             raise ValueError("probability_tolerance must be nonnegative")
 
-        phi = self.for_allowance(allowance)
+        # Segments outside the support carry no probability, so the envelope
+        # is only needed where the distribution lives.
+        support = getattr(distribution, "support_interval", None)
+        phi = self.for_allowance(allowance, valid_interval=support() if support else None)
         segment_count = phi.breakpoints.size
         probabilities = np.empty(segment_count, dtype=float)
         first_moments = np.empty(segment_count, dtype=float)
@@ -171,7 +200,7 @@ class RouteValueOracle:
             first_moments[segment] = max(first_moment, 0.0)
 
         total_probability = float(np.sum(probabilities))
-        if not np.isclose(total_probability, 1.0, rtol=0.0, atol=probability_tolerance):
+        if not abs(total_probability - 1.0) <= probability_tolerance:
             msg = (
                 "distribution must place total probability one on the "
                 f"route-value domain, got {total_probability}"

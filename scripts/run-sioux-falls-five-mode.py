@@ -11,12 +11,20 @@ from time import perf_counter
 
 import numpy as np
 
+from maas_bundle.benchmarks.regional_ccp import CcpRegionalSolver
+from maas_bundle.benchmarks.initialization import sample_profitable_menus
 from maas_bundle.benchmarks.sioux_falls import generate_sioux_falls_initial_menus
 from maas_bundle.benchmarks.sioux_falls_preprocessing import DEFAULT_VERTEX_CACHE
 from maas_bundle.design.primal import solve_primal
 from maas_bundle.design.regional import ScipyRegionalSolver
 from maas_bundle.examples.sioux_falls import build_sioux_falls_problem, initial_sioux_falls_menu
 from maas_bundle.examples.sioux_falls_config import DEFAULT_SIOUX_FALLS_CONFIG
+from maas_bundle.examples.sioux_falls_transit import (
+    DEFAULT_TRANSIT_CONFIG,
+    build_transit_problem,
+    draw_transit_menu,
+    initial_transit_menu,
+)
 
 
 def assignment_signature(assignment):
@@ -26,6 +34,10 @@ def assignment_signature(assignment):
 def main():
     parser = argparse.ArgumentParser(__doc__)
     parser.add_argument("--oracle-cache", default=DEFAULT_VERTEX_CACHE)
+    parser.add_argument(
+        "--instance", choices=("five-mode", "transit"), default="five-mode",
+        help="five overlapping modes, or line-based bus and metro with car",
+    )
     parser.add_argument(
         "--output", default="results/sioux_falls_five_modes/design_exploratory.json"
     )
@@ -43,6 +55,20 @@ def main():
         "--solver-fallback", action="store_true", help="allow trust-constr after SLSQP retries"
     )
     parser.add_argument(
+        "--regional-solver", choices=("slsqp", "ccp"), default="slsqp",
+        help="local method for the restricted fixed-assignment problems",
+    )
+    parser.add_argument("--ccp-outer-iterations", type=int, default=400)
+    parser.add_argument("--ccp-cut-iterations", type=int, default=200)
+    parser.add_argument(
+        "--ccp-improvement-tolerance", type=float, default=1e-4,
+        help="relative profit improvement below which CCP may stop",
+    )
+    parser.add_argument(
+        "--ccp-step-tolerance", type=float, default=1e-3,
+        help="relative menu change below which CCP may stop",
+    )
+    parser.add_argument(
         "--strict-kkt", action="store_true", help="enable independent KKT acceptance"
     )
     parser.add_argument(
@@ -55,17 +81,27 @@ def main():
         parser.error("restart counts must be nonnegative")
     search_restarts = args.search_restarts if not args.no_recovery else 0
     started = perf_counter()
-    problem = build_sioux_falls_problem(oracle_cache_path=args.oracle_cache)
-    menu = initial_sioux_falls_menu()
-    if args.seed is not None:
-        menu = generate_sioux_falls_initial_menus(1, seed=args.seed, problem=problem)[0]
+    if args.instance == "transit":
+        experiment = DEFAULT_TRANSIT_CONFIG
+        problem = build_transit_problem(oracle_cache_path=args.oracle_cache)
+        menu = initial_transit_menu()
+        if args.seed is not None:
+            random = np.random.default_rng(args.seed)
+            menu = sample_profitable_menus(problem, lambda: draw_transit_menu(random), 1)[0]
+    else:
+        experiment = DEFAULT_SIOUX_FALLS_CONFIG
+        problem = build_sioux_falls_problem(oracle_cache_path=args.oracle_cache)
+        menu = initial_sioux_falls_menu()
+        if args.seed is not None:
+            menu = generate_sioux_falls_initial_menus(1, seed=args.seed, problem=problem)[0]
     incumbent = problem.evaluate_assignment(menu)
     initial_profit = incumbent.total_profit
     payload = {
-        "experiment": DEFAULT_SIOUX_FALLS_CONFIG.metadata(),
+        "experiment": experiment.metadata(),
+        "instance": args.instance,
         "oracle_cache": args.oracle_cache,
         "traveler_types": problem.traveler_count,
-        "upper_variables": 12,
+        "upper_variables": menu.prices.size - 1 + menu.allowances[1:].size,
         "settings": {
             "wall_seconds": args.wall_seconds,
             "nlp_max_iterations": args.nlp_iterations,
@@ -76,6 +112,11 @@ def main():
             "numerical_constraint_recovery": args.numerical_constraint_recovery,
             "solver_fallback": args.solver_fallback and not args.no_recovery,
             "check_kkt": args.strict_kkt,
+            "regional_solver": args.regional_solver,
+            "ccp_outer_iterations": args.ccp_outer_iterations,
+            "ccp_cut_iterations": args.ccp_cut_iterations,
+            "ccp_improvement_tolerance": args.ccp_improvement_tolerance,
+            "ccp_step_tolerance": args.ccp_step_tolerance,
             "seed": args.seed,
         },
         "initial_profit": initial_profit,
@@ -109,6 +150,14 @@ def main():
         enable_fallback=args.solver_fallback,
         numerical_constraint_recovery=args.numerical_constraint_recovery,
     )
+    if args.regional_solver == "ccp":
+        backend = CcpRegionalSolver(
+            outer_iterations=args.ccp_outer_iterations,
+            cut_iterations=args.ccp_cut_iterations,
+            improvement_tolerance=args.ccp_improvement_tolerance,
+            step_tolerance=args.ccp_step_tolerance,
+            check_kkt=args.strict_kkt,
+        )
 
     class LoggedSolver:
         name = backend.name

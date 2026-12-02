@@ -23,6 +23,9 @@ class TripFrequencyDistribution(Protocol):
     def first_moment(self, lower: float, upper: float) -> float:
         """Return ``E[mu * 1{lower <= mu < upper}]``."""
 
+    # Optional: ``support_interval()`` returns finite ``(lower, upper)`` bounds
+    # containing all probability. Valuation then skips the rest of the half-line.
+
 
 @dataclass(frozen=True)
 class UniformDemandDistribution:
@@ -45,6 +48,11 @@ class UniformDemandDistribution:
 
         object.__setattr__(self, "lower", lower)
         object.__setattr__(self, "upper", upper)
+
+    def support_interval(self) -> tuple[float, float]:
+        """Return the closed interval carrying all probability."""
+
+        return self.lower, self.upper
 
     def probability(self, lower: float, upper: float) -> float:
         """Return the probability in ``[lower, upper)``."""
@@ -98,6 +106,11 @@ class DiscreteDemandDistribution:
         object.__setattr__(self, "support", immutable_support)
         object.__setattr__(self, "probabilities", immutable_probabilities)
 
+    def support_interval(self) -> tuple[float, float]:
+        """Return the closed interval carrying all probability."""
+
+        return float(self.support[0]), float(self.support[-1])
+
     def probability(self, lower: float, upper: float) -> float:
         """Return the probability mass in ``[lower, upper)``."""
 
@@ -138,6 +151,11 @@ class TriangularDemandDistribution:
         object.__setattr__(self, "lower", lower)
         object.__setattr__(self, "mode", mode)
         object.__setattr__(self, "upper", upper)
+
+    def support_interval(self) -> tuple[float, float]:
+        """Return the closed interval carrying all probability."""
+
+        return self.lower, self.upper
 
     def probability(self, lower: float, upper: float) -> float:
         """Return the probability in ``[lower, upper)``."""

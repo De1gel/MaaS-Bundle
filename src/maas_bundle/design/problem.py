@@ -48,6 +48,7 @@ class BundleDesignProblem:
     _valuation_cache: dict[tuple[int, int], tuple[bytes, RouteValuation]] = field(
         init=False, repr=False, compare=False
     )
+    _valuation_classes: tuple[tuple[int, ...], ...] = field(init=False, repr=False, compare=False)
 
     def __init__(
         self,
@@ -72,8 +73,8 @@ class BundleDesignProblem:
         object.__setattr__(self, "demand_distributions", demand_distributions)
         object.__setattr__(self, "price_upper_bounds", price_upper_bounds)
         object.__setattr__(self, "allowance_upper_bounds", allowance_upper_bounds)
-        # At most one exact allowance entry per traveler/bundle. PAYG's entry
-        # remains valid across menus because its allowance is fixed at zero.
+        # At most one exact allowance entry per valuation class and bundle.
+        # PAYG's entry remains valid across menus because its allowance is zero.
         object.__setattr__(self, "_valuation_cache", {})
         self.__post_init__()
 
@@ -122,6 +123,9 @@ class BundleDesignProblem:
                 raise ValueError(f"{name} must be nonnegative, with no NaN entries")
             bounds.setflags(write=False)
             object.__setattr__(self, name, bounds)
+        object.__setattr__(
+            self, "_valuation_classes", _valuation_classes(oracle_rows, distributions)
+        )
 
     @property
     def unit_allowance_cost(self) -> NDArray[np.float64] | None:
@@ -166,6 +170,15 @@ class BundleDesignProblem:
         gradients.setflags(write=False)
         return gradients
 
+    def valuation_class(self, traveler: int, bundle: int) -> int:
+        """Identify the route-value function ``G`` of a traveler and bundle.
+
+        Pairs with identical dual vertices and an equal demand distribution
+        share a class, so their valuation at an allowance is computed once.
+        """
+
+        return self._valuation_classes[traveler][bundle]
+
     def evaluate_valuations(self, menu: BundleMenu) -> ValuationTable:
         """Evaluate all ``G_ib`` and expected shadow prices at a menu."""
 
@@ -199,10 +212,11 @@ class BundleDesignProblem:
             dtype=float,
         )
         cache: dict[tuple[int, int], tuple[bytes, RouteValuation]] = self._valuation_cache
+        classes = self._valuation_classes
         for bundle, allowance in enumerate(menu.allowances):
             key = allowance.tobytes()
             for row, traveler in enumerate(travelers):
-                pair = (int(traveler), bundle)
+                pair = (classes[traveler][bundle], bundle)
                 cached = cache.get(pair)
                 if cached is None or cached[0] != key:
                     oracle = self.route_oracles[traveler][bundle]
@@ -263,3 +277,29 @@ class BundleDesignProblem:
             raise ValueError("menu must use the problem allowance dimensions")
         if menu.prices[0] != 0.0 or np.any(menu.allowances[0] != 0.0):
             raise ValueError("bundle zero must be the zero-price, zero-allowance PAYG option")
+
+
+def _valuation_classes(oracle_rows, distributions) -> tuple[tuple[int, ...], ...]:
+    """Number each distinct pair of vertex set and demand distribution."""
+
+    oracle_ids: dict[int, int] = {}
+    vertex_ids: dict[tuple[tuple[int, ...], bytes], int] = {}
+    class_ids: dict[tuple[int, object], int] = {}
+    rows = []
+    for row, distribution in zip(oracle_rows, distributions, strict=True):
+        try:
+            hash(distribution)
+            law: object = (type(distribution), distribution)
+        except TypeError:
+            # Unhashable distributions are only ever equal to themselves here.
+            law = id(distribution)
+        ids = []
+        for oracle in row:
+            vertex_id = oracle_ids.get(id(oracle))
+            if vertex_id is None:
+                content = (oracle.vertices.shape, oracle.vertices.tobytes())
+                vertex_id = vertex_ids.setdefault(content, len(vertex_ids))
+                oracle_ids[id(oracle)] = vertex_id
+            ids.append(class_ids.setdefault((vertex_id, law), len(class_ids)))
+        rows.append(tuple(ids))
+    return tuple(rows)

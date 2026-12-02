@@ -29,6 +29,8 @@ def main():
         "--numerical-constraint-recovery", action=argparse.BooleanOptionalAction, default=True
     )
     parser.add_argument("--solver-fallback", action="store_true")
+    parser.add_argument("--regional-solver", choices=("slsqp", "ccp"), default="slsqp")
+    parser.add_argument("--instance", choices=("five-mode", "transit"), default="five-mode")
     parser.add_argument(
         "--oracle-cache", default="results/sioux_falls_five_modes/dual_vertices.npz"
     )
@@ -113,6 +115,7 @@ def main():
             "--nlp-iterations", str(args.nlp_iterations), "--max-regions", str(args.max_regions),
             "--slsqp-restarts", str(args.slsqp_restarts),
             "--search-restarts", str(args.search_restarts),
+            "--regional-solver", args.regional_solver, "--instance", args.instance,
         ]
         if args.solver_fallback:
             command.append("--solver-fallback")

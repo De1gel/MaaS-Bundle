@@ -96,7 +96,9 @@ class HighsSpatialSearch(_BASE.SpatialSearch):
         node_gap_limit=np.inf,
         budget_polytope=False,
         record_root=False,
+        linear_reference=None,
     ):
+        self.linear_reference = linear_reference
         super().__init__(regional, None, seeds, seconds=seconds, gap=gap)
         # Options unknown to scipy are forwarded directly to HiGHS.
         warnings.filterwarnings(
@@ -176,6 +178,16 @@ class HighsSpatialSearch(_BASE.SpatialSearch):
         inputs = allowances.view()
         inputs.setflags(write=False)
         return self.demand * checked_cost_values(self.provision_cost, inputs)
+
+    def profile(self, eps):
+        previous_value, previous_menu = self.best_value, self.best_menu
+        super().profile(eps)
+        if self.linear_reference is not None and self.best_value > previous_value:
+            unit, upper = self.linear_reference
+            menu = self.best_menu
+            linear_profit = self.demand @ (menu.prices[1:] - menu.allowances[1:] @ unit)
+            if linear_profit > upper + PROFIT_CUTOFF_PAD:
+                self.best_value, self.best_menu = previous_value, previous_menu
 
     def bundle_cost_at(self, b, vertices):
         allowances = np.zeros((2, self.m))
@@ -368,6 +380,13 @@ class HighsSpatialSearch(_BASE.SpatialSearch):
         order[:2] = [1, -1]
         rows.append(order)
         rhs.append(0)
+        if self.linear_reference is not None:
+            unit, reference_cap = self.linear_reference
+            reference = np.zeros(width)
+            reference[:2] = self.demand
+            reference[eps] = -self.demand[:, None] * unit
+            rows.append(reference)
+            rhs.append(reference_cap + PROFIT_CUTOFF_PAD)
 
         def add_plane(key, intercept, grad):
             _, b = key
@@ -674,6 +693,7 @@ def run_one(
     budget_polytope=False,
     separate_root=False,
     cost_case="linear",
+    linear_reference=None,
 ):
     if previous is not None and previous.get("cost_case", "linear") != cost_case:
         raise ValueError("Saved bounds belong to a different cost objective")
@@ -681,7 +701,13 @@ def run_one(
     baseline = historical["calls"][number - 1]
     trace = json.loads(Path(historical["source_trace"]).read_text())
     saved = trace["calls"][number - 1]
-    problem = benchmark_cost(_H.build_sioux_falls_problem(oracle_cache_path=CACHE), cost_case)
+    base_problem = _H.build_sioux_falls_problem(oracle_cache_path=CACHE)
+    problem = benchmark_cost(base_problem, cost_case)
+    reference = None
+    if linear_reference is not None:
+        if linear_reference["call"] != number or linear_reference["region"] != saved["region"]:
+            raise ValueError("Linear reference must use the same fixed-assignment region")
+        reference = (base_problem.unit_allowance_cost, float(linear_reference["upper"]))
     alpha = np.array(trace["regions"][saved["assignment_sha256"]]["assigned_bundles"])
     full = _H.make_regional(
         problem,
@@ -768,6 +794,7 @@ def run_one(
         node_tightening=node_tightening,
         node_gap_limit=node_gap_limit,
         budget_polytope=budget_polytope,
+        linear_reference=reference,
     )
     result = search.run()
     lower, menu = max(feasible_profits([*seeds, restore(result["best_menu"])]), key=lambda x: x[0])
@@ -784,6 +811,7 @@ def run_one(
         "old_upper": old_upper,
         "local_profit": local_profit,
         "local_seconds": local_seconds,
+        "linear_reference_upper": None if reference is None else reference[1],
         "lower": lower,
         "upper": max(lower, upper),
         "gap": max(0.0, upper - lower),
@@ -810,6 +838,9 @@ def main():
     parser.add_argument("--budget-polytope", action="store_true")
     parser.add_argument("--separate-root", action="store_true")
     parser.add_argument("--cost-case", choices=COST_CASES, default="linear")
+    parser.add_argument(
+        "--linear-reference", type=Path, help="saved linear bound report for cutoffs"
+    )
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     path = args.output / "bounds.json"
@@ -821,6 +852,14 @@ def main():
         if report.get("cost_case", "linear") != args.cost_case:
             parser.error("--previous must use the same cost case")
         previous = {row["call"]: row for row in report["calls"]}
+    linear_references = {}
+    if args.linear_reference is not None:
+        report = json.loads(args.linear_reference.read_text())
+        if report.get("cost_case", "linear") != "linear":
+            parser.error("--linear-reference requires a linear-cost bound report")
+        linear_references = {row["call"]: row for row in report["calls"]}
+        if not set(args.calls).issubset(linear_references):
+            parser.error("--linear-reference must cover every requested call")
     records = []
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
         for future in as_completed(
@@ -837,6 +876,7 @@ def main():
                     budget_polytope=args.budget_polytope,
                     separate_root=args.separate_root,
                     cost_case=args.cost_case,
+                    linear_reference=linear_references.get(n),
                 )
                 for n in args.calls
             ]
@@ -855,6 +895,9 @@ def main():
                     "node_gap_limit": args.node_gap_limit,
                     "budget_polytope": args.budget_polytope,
                     "separate_root": args.separate_root,
+                    "linear_reference": str(args.linear_reference)
+                    if args.linear_reference
+                    else None,
                     "calls": records,
                 },
             )

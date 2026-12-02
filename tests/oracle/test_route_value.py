@@ -7,7 +7,12 @@ from maas_bundle import (
     RouteValuation,
     RouteValueOracle,
     UniformDemandDistribution,
+    build_piecewise_phi,
     build_route_value_oracle,
+)
+from maas_bundle.oracle.demand_distribution import (
+    DiscreteDemandDistribution,
+    TriangularDemandDistribution,
 )
 
 
@@ -170,3 +175,53 @@ def test_expected_valuation_rejects_negative_probability_tolerance(oracle) -> No
 
     with pytest.raises(ValueError, match="probability_tolerance must be nonnegative"):
         oracle.expected_valuation([3.0], distribution, probability_tolerance=-1.0)
+
+
+def _reference_valuation(oracle, allowance, distribution):
+    # Integrate the envelope built by the sequential reference on the half-line.
+    phi = build_piecewise_phi(oracle.vertices, allowance)
+    value, omega = 0.0, np.zeros(oracle.mode_count)
+    for segment, lower in enumerate(phi.breakpoints):
+        upper = phi.breakpoints[segment + 1] if segment + 1 < phi.breakpoints.size else np.inf
+        probability = distribution.probability(lower, upper)
+        value += phi.slopes[segment] * distribution.first_moment(lower, upper)
+        value += phi.intercepts[segment] * probability
+        omega += probability * oracle.omega[phi.active_vertex_indices[segment]]
+    return value, omega
+
+
+@pytest.mark.parametrize(
+    "distribution",
+    [
+        UniformDemandDistribution(2.0, 5.0),
+        TriangularDemandDistribution(1.0, 2.5, 6.0),
+        DiscreteDemandDistribution([1.0, 3.0, 6.0], [0.2, 0.5, 0.3]),
+    ],
+)
+def test_support_window_and_slope_groups_match_sequential_reference(distribution) -> None:
+    rng = np.random.default_rng(7)
+    for _ in range(40):
+        # Repeated slopes and repeated rows exercise the tie order.
+        vertices = np.column_stack(
+            [rng.integers(0, 6, 30).astype(float), rng.integers(0, 4, (30, 3)).astype(float)]
+        )
+        vertices = np.vstack([vertices, vertices[:5]])
+        oracle = RouteValueOracle(vertices)
+        for allowance in (np.zeros(3), np.array([1.5, 0.0, 0.25]), rng.uniform(0, 3, 3)):
+            reference = build_piecewise_phi(oracle.vertices, allowance)
+            full = oracle.for_allowance(allowance)
+            np.testing.assert_array_equal(full.breakpoints, reference.breakpoints)
+            np.testing.assert_array_equal(
+                full.active_vertex_indices, reference.active_vertex_indices
+            )
+            value, omega = _reference_valuation(oracle, allowance, distribution)
+            valuation = oracle.expected_valuation(allowance, distribution)
+            assert valuation.value == pytest.approx(value, abs=1e-12)
+            np.testing.assert_allclose(valuation.expected_omega, omega, atol=1e-12)
+
+
+def test_valid_interval_must_be_finite_and_ordered(oracle) -> None:
+    with pytest.raises(ValueError, match="valid_interval"):
+        oracle.for_allowance([3.0], valid_interval=(2.0, 1.0))
+    with pytest.raises(ValueError, match="valid_interval"):
+        oracle.for_allowance([3.0], valid_interval=(0.0, np.inf))

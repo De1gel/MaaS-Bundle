@@ -1,0 +1,748 @@
+{
+  "experiment": {
+    "parameters": {
+      "version": "sioux-falls-monthly-usd-overlapping-five-mode-v3",
+      "segment_shares": [
+        0.45,
+        0.55
+      ],
+      "value_of_time_usd_per_minute": [
+        0.18,
+        0.32
+      ],
+      "preference_usd_per_link_use": [
+        [
+          0.02,
+          0.04,
+          0.06,
+          0.08,
+          0.1
+        ],
+        [
+          0.08,
+          0.065,
+          0.05,
+          0.04,
+          0.03
+        ]
+      ],
+      "travel_time_factors": [
+        1.5,
+        1.0,
+        2.5,
+        0.65,
+        0.85
+      ],
+      "payg_usd_per_link_use": [
+        0.3,
+        0.6,
+        0.1,
+        1.2,
+        0.9
+      ],
+      "provision_usd_per_link_use": [
+        0.05,
+        0.08,
+        0.02,
+        0.15,
+        0.1
+      ],
+      "low_frequency_trips_per_month": [
+        8.0,
+        20.0
+      ],
+      "high_frequency_trips_per_month": [
+        20.0,
+        32.0,
+        44.0
+      ],
+      "initial_prices_usd_per_month": [
+        0.0,
+        20.0,
+        40.0
+      ],
+      "initial_allowances_link_uses_per_month": [
+        [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        [
+          16.0,
+          16.0,
+          4.0,
+          6.0,
+          6.0
+        ],
+        [
+          40.0,
+          40.0,
+          12.0,
+          18.0,
+          18.0
+        ]
+      ],
+      "sampled_price_bounds_usd_per_month": [
+        4.0,
+        64.0
+      ],
+      "sampled_basic_allowance_bounds_link_uses_per_month": [
+        0.0,
+        48.0
+      ],
+      "sampled_premium_increment_bounds_link_uses_per_month": [
+        0.0,
+        72.0
+      ]
+    },
+    "billing_period": "month",
+    "currency": "USD",
+    "units": {
+      "free_flow_time": "minute",
+      "source_free_flow_time": "0.01 hour",
+      "prices": "USD/person/month",
+      "allowances": "passenger-link traversals/person/month",
+      "trip_frequency": "one-way OD trips/person/month",
+      "mode_usage": "passenger-link traversals/OD trip",
+      "normalized_profit": "USD/person/month",
+      "true_profit": "USD/person/month",
+      "traveler_weights": "dimensionless population-share proxy",
+      "source_od_flow_and_capacity": "TNTP scaled flow units",
+      "solve_time_seconds": "second"
+    },
+    "source_time_to_minutes": 0.6,
+    "mode_order": [
+      "bus",
+      "metro",
+      "bike",
+      "ride_hailing",
+      "car_sharing"
+    ],
+    "mode_availability": "all five modes share every physical link; synthetic travel times and costs",
+    "od_weighting": "segment share times normalized source OD flow; not monthly population",
+    "synthetic_parameters": true,
+    "path_scope": "all multimodal routes; complete vertex separation by shortest paths"
+  },
+  "oracle_cache": "results/sioux_falls_five_modes/dual_vertices.npz",
+  "traveler_types": 1056,
+  "upper_variables": 12,
+  "settings": {
+    "wall_seconds": 300,
+    "nlp_max_iterations": 2000,
+    "max_regions": 30,
+    "recovery": true,
+    "slsqp_restarts": 1,
+    "search_restarts": 0,
+    "numerical_constraint_recovery": false,
+    "solver_fallback": true,
+    "check_kkt": false,
+    "regional_solver": "ccp",
+    "ccp_outer_iterations": 400,
+    "ccp_cut_iterations": 200,
+    "seed": 20261108
+  },
+  "initial_profit": 4.897579321331558,
+  "initial_prices": [
+    0.0,
+    12.769129137597416,
+    52.704011836523705
+  ],
+  "initial_allowances": [
+    [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    [
+      20.105339096407672,
+      19.26473248472592,
+      6.413157979733677,
+      39.32156183491447,
+      6.310518012240724
+    ],
+    [
+      33.75242080545695,
+      26.51298614861479,
+      21.262806421818155,
+      58.64260045691566,
+      50.82906119695795
+    ]
+  ],
+  "initial_assignment_sha256": "d4873fa4e23598bfe9f7db116a1547981a6f3ae02b82ca57abcc87cb487c3b0d",
+  "status": "consistent_candidate",
+  "valid": true,
+  "nlp_attempts": [
+    {
+      "solver": "ccp-highs",
+      "status": "success",
+      "time_seconds": 0.7758591669844463,
+      "iterations": 4,
+      "objective": 12.557243146687735,
+      "max_violation": 9.474529605313364e-09,
+      "optimality": null,
+      "kkt_residual": null,
+      "kkt_checked": false,
+      "kkt_satisfied": null,
+      "critical_constraints": 12,
+      "variables": 12,
+      "attempts": 1,
+      "native_success": true,
+      "raw_status": null,
+      "message": "small_improvement; 425 LP solves",
+      "attempt_history": []
+    },
+    {
+      "solver": "ccp-highs",
+      "status": "success",
+      "time_seconds": 0.6732665410090704,
+      "iterations": 8,
+      "objective": 11.569180241130928,
+      "max_violation": 9.388408273025561e-09,
+      "optimality": null,
+      "kkt_residual": null,
+      "kkt_checked": false,
+      "kkt_satisfied": null,
+      "critical_constraints": 14,
+      "variables": 12,
+      "attempts": 1,
+      "native_success": true,
+      "raw_status": null,
+      "message": "small_improvement; 367 LP solves",
+      "attempt_history": []
+    },
+    {
+      "solver": "ccp-highs",
+      "status": "success",
+      "time_seconds": 2.6529659170191735,
+      "iterations": 30,
+      "objective": 11.376950143684697,
+      "max_violation": 9.97121318846439e-09,
+      "optimality": null,
+      "kkt_residual": null,
+      "kkt_checked": false,
+      "kkt_satisfied": null,
+      "critical_constraints": 17,
+      "variables": 12,
+      "attempts": 1,
+      "native_success": true,
+      "raw_status": null,
+      "message": "small_improvement; 1375 LP solves",
+      "attempt_history": []
+    },
+    {
+      "solver": "ccp-highs",
+      "status": "success",
+      "time_seconds": 0.4204946249956265,
+      "iterations": 2,
+      "objective": 11.998494944010885,
+      "max_violation": 9.581270887792925e-09,
+      "optimality": null,
+      "kkt_residual": null,
+      "kkt_checked": false,
+      "kkt_satisfied": null,
+      "critical_constraints": 28,
+      "variables": 12,
+      "attempts": 1,
+      "native_success": true,
+      "raw_status": null,
+      "message": "small_improvement; 181 LP solves",
+      "attempt_history": []
+    },
+    {
+      "solver": "ccp-highs",
+      "status": "success",
+      "time_seconds": 2.941495250008302,
+      "iterations": 17,
+      "objective": 11.6154801883604,
+      "max_violation": 9.728665872899e-09,
+      "optimality": null,
+      "kkt_residual": null,
+      "kkt_checked": false,
+      "kkt_satisfied": null,
+      "critical_constraints": 30,
+      "variables": 12,
+      "attempts": 1,
+      "native_success": true,
+      "raw_status": null,
+      "message": "small_improvement; 1119 LP solves",
+      "attempt_history": []
+    },
+    {
+      "solver": "ccp-highs",
+      "status": "success",
+      "time_seconds": 1.2382750829856377,
+      "iterations": 8,
+      "objective": 11.737431038797242,
+      "max_violation": 9.919745025399607e-09,
+      "optimality": null,
+      "kkt_residual": null,
+      "kkt_checked": false,
+      "kkt_satisfied": null,
+      "critical_constraints": 26,
+      "variables": 12,
+      "attempts": 1,
+      "native_success": true,
+      "raw_status": null,
+      "message": "small_improvement; 566 LP solves",
+      "attempt_history": []
+    },
+    {
+      "solver": "ccp-highs",
+      "status": "success",
+      "time_seconds": 0.5488525000109803,
+      "iterations": 3,
+      "objective": 11.685228921246157,
+      "max_violation": 9.688868374269077e-09,
+      "optimality": null,
+      "kkt_residual": null,
+      "kkt_checked": false,
+      "kkt_satisfied": null,
+      "critical_constraints": 27,
+      "variables": 12,
+      "attempts": 1,
+      "native_success": true,
+      "raw_status": null,
+      "message": "small_improvement; 242 LP solves",
+      "attempt_history": []
+    }
+  ],
+  "search_attempts": [
+    {
+      "number": 1,
+      "initial_profit": 4.897579321331558,
+      "initial_prices": [
+        0.0,
+        12.769129137597416,
+        52.704011836523705
+      ],
+      "initial_allowances": [
+        [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        [
+          20.105339096407672,
+          19.26473248472592,
+          6.413157979733677,
+          39.32156183491447,
+          6.310518012240724
+        ],
+        [
+          33.75242080545695,
+          26.51298614861479,
+          21.262806421818155,
+          58.64260045691566,
+          50.82906119695795
+        ]
+      ],
+      "initial_assignment_sha256": "d4873fa4e23598bfe9f7db116a1547981a6f3ae02b82ca57abcc87cb487c3b0d",
+      "first_nlp_index": 0,
+      "completed_nlp_calls": 7,
+      "diagnostics": {
+        "status": "consistent_candidate",
+        "valid": true,
+        "assignment_consistent": true,
+        "full_separation": true,
+        "regional_success": true,
+        "regional_kkt": null,
+        "user_ties": 20,
+        "double_ties": 0
+      },
+      "candidate_metrics": {
+        "status": "consistent",
+        "regions": 3,
+        "assignment_changes": 2,
+        "assignment_revisits": 0,
+        "changed_travelers": 8,
+        "generation_iterations": 7,
+        "nlp_solves": 7,
+        "regional_objective": 11.685228921246157,
+        "boundary_trials": 0,
+        "boundary_returns": 0,
+        "boundary_search_complete": true,
+        "true_profit": 11.685228921246157,
+        "time_seconds": 9.62156275002053
+      },
+      "region_history": [
+        {
+          "region": 1,
+          "assumed_assignment_sha256": "d4873fa4e23598bfe9f7db116a1547981a6f3ae02b82ca57abcc87cb487c3b0d",
+          "revisited_assignment": false,
+          "regional_objective": 11.376950143684697,
+          "true_profit": 11.54188458324531,
+          "accepted": true,
+          "changed_travelers": 4,
+          "boundary_origin": null,
+          "boundary_returned": false,
+          "user_ties": 24,
+          "double_ties": 0,
+          "generation_iterations": 3,
+          "nlp_objectives": [
+            12.557243146687735,
+            11.569180241130928,
+            11.376950143684697
+          ],
+          "prices": [
+            0.0,
+            12.094643932771696,
+            97.51643535195493
+          ],
+          "allowances": [
+            [
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              8.008158133677265,
+              12.772714001811233,
+              0.0,
+              13.96885917501133,
+              0.0
+            ],
+            [
+              1.154924447731985,
+              23.774572364948398,
+              0.0,
+              129.29332127153236,
+              0.0
+            ]
+          ]
+        },
+        {
+          "region": 2,
+          "assumed_assignment_sha256": "944c45b80ec536f93aaae9f4a166e4800af4938663542bab61d9ad32a1c09340",
+          "revisited_assignment": false,
+          "regional_objective": 11.6154801883604,
+          "true_profit": 11.657225725827992,
+          "accepted": true,
+          "changed_travelers": 4,
+          "boundary_origin": null,
+          "boundary_returned": false,
+          "user_ties": 24,
+          "double_ties": 0,
+          "generation_iterations": 2,
+          "nlp_objectives": [
+            11.998494944010885,
+            11.6154801883604
+          ],
+          "prices": [
+            0.0,
+            11.915655192671103,
+            99.57906176053793
+          ],
+          "allowances": [
+            [
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              8.10796088741288,
+              15.42509412512106,
+              0.0,
+              11.149878326159957,
+              0.0
+            ],
+            [
+              0.0,
+              0.8454519473565824,
+              0.0,
+              141.73943774396975,
+              12.220111155438714
+            ]
+          ]
+        },
+        {
+          "region": 3,
+          "assumed_assignment_sha256": "a62dd161ab1d8358a96dc9d2f883ff60c3e3e5e4da5ec8eefe8c93c867f4fa2d",
+          "revisited_assignment": false,
+          "regional_objective": 11.685228921246157,
+          "true_profit": 11.685228921246157,
+          "accepted": true,
+          "changed_travelers": 0,
+          "boundary_origin": null,
+          "boundary_returned": false,
+          "user_ties": 20,
+          "double_ties": 0,
+          "generation_iterations": 2,
+          "nlp_objectives": [
+            11.737431038797242,
+            11.685228921246157
+          ],
+          "prices": [
+            0.0,
+            11.743877377299794,
+            99.44517033921302
+          ],
+          "allowances": [
+            [
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              8.739857800903367,
+              15.302627991845293,
+              0.0,
+              10.072013285549097,
+              5.875530461372092e-10
+            ],
+            [
+              0.0,
+              2.7655783134134646,
+              0.0,
+              129.20154886604584,
+              19.2459351758957
+            ]
+          ]
+        }
+      ]
+    }
+  ],
+  "elapsed_seconds": 9.782524625014048,
+  "best_observed_profit": 11.742632123928786,
+  "best_observed_prices": [
+    0.0,
+    11.502161005951896,
+    99.7042995681409
+  ],
+  "best_observed_allowances": [
+    [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    [
+      6.522232478085784,
+      22.886973478384025,
+      2.644312952183862e-08,
+      4.891364007073216,
+      0.0
+    ],
+    [
+      0.0,
+      18.451526968034194,
+      0.0,
+      127.41612874132906,
+      8.649568433372195
+    ]
+  ],
+  "active_search_attempt": 1,
+  "diagnostics": {
+    "status": "consistent_candidate",
+    "valid": true,
+    "assignment_consistent": true,
+    "full_separation": true,
+    "regional_success": true,
+    "regional_kkt": null,
+    "user_ties": 20,
+    "double_ties": 0
+  },
+  "diagnostic_message": "candidate passes regional checks and completed boundary search; not a second-order certificate; exploratory candidate: independent KKT was not checked",
+  "candidate_metrics": {
+    "status": "consistent",
+    "regions": 3,
+    "assignment_changes": 2,
+    "assignment_revisits": 0,
+    "changed_travelers": 8,
+    "generation_iterations": 7,
+    "nlp_solves": 7,
+    "regional_objective": 11.685228921246157,
+    "boundary_trials": 0,
+    "boundary_returns": 0,
+    "boundary_search_complete": true,
+    "true_profit": 11.685228921246157,
+    "time_seconds": 9.62156275002053
+  },
+  "candidate_prices": [
+    0.0,
+    11.743877377299794,
+    99.44517033921302
+  ],
+  "candidate_allowances": [
+    [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    [
+      8.739857800903367,
+      15.302627991845293,
+      0.0,
+      10.072013285549097,
+      5.875530461372092e-10
+    ],
+    [
+      0.0,
+      2.7655783134134646,
+      0.0,
+      129.20154886604584,
+      19.2459351758957
+    ]
+  ],
+  "candidate_assignment_counts": [
+    74,
+    846,
+    136
+  ],
+  "candidate_assignment_sha256": "a62dd161ab1d8358a96dc9d2f883ff60c3e3e5e4da5ec8eefe8c93c867f4fa2d",
+  "candidate_region_history": [
+    {
+      "region": 1,
+      "assumed_assignment_sha256": "d4873fa4e23598bfe9f7db116a1547981a6f3ae02b82ca57abcc87cb487c3b0d",
+      "revisited_assignment": false,
+      "regional_objective": 11.376950143684697,
+      "true_profit": 11.54188458324531,
+      "accepted": true,
+      "changed_travelers": 4,
+      "boundary_origin": null,
+      "boundary_returned": false,
+      "user_ties": 24,
+      "double_ties": 0,
+      "generation_iterations": 3,
+      "nlp_objectives": [
+        12.557243146687735,
+        11.569180241130928,
+        11.376950143684697
+      ],
+      "prices": [
+        0.0,
+        12.094643932771696,
+        97.51643535195493
+      ],
+      "allowances": [
+        [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        [
+          8.008158133677265,
+          12.772714001811233,
+          0.0,
+          13.96885917501133,
+          0.0
+        ],
+        [
+          1.154924447731985,
+          23.774572364948398,
+          0.0,
+          129.29332127153236,
+          0.0
+        ]
+      ]
+    },
+    {
+      "region": 2,
+      "assumed_assignment_sha256": "944c45b80ec536f93aaae9f4a166e4800af4938663542bab61d9ad32a1c09340",
+      "revisited_assignment": false,
+      "regional_objective": 11.6154801883604,
+      "true_profit": 11.657225725827992,
+      "accepted": true,
+      "changed_travelers": 4,
+      "boundary_origin": null,
+      "boundary_returned": false,
+      "user_ties": 24,
+      "double_ties": 0,
+      "generation_iterations": 2,
+      "nlp_objectives": [
+        11.998494944010885,
+        11.6154801883604
+      ],
+      "prices": [
+        0.0,
+        11.915655192671103,
+        99.57906176053793
+      ],
+      "allowances": [
+        [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        [
+          8.10796088741288,
+          15.42509412512106,
+          0.0,
+          11.149878326159957,
+          0.0
+        ],
+        [
+          0.0,
+          0.8454519473565824,
+          0.0,
+          141.73943774396975,
+          12.220111155438714
+        ]
+      ]
+    },
+    {
+      "region": 3,
+      "assumed_assignment_sha256": "a62dd161ab1d8358a96dc9d2f883ff60c3e3e5e4da5ec8eefe8c93c867f4fa2d",
+      "revisited_assignment": false,
+      "regional_objective": 11.685228921246157,
+      "true_profit": 11.685228921246157,
+      "accepted": true,
+      "changed_travelers": 0,
+      "boundary_origin": null,
+      "boundary_returned": false,
+      "user_ties": 20,
+      "double_ties": 0,
+      "generation_iterations": 2,
+      "nlp_objectives": [
+        11.737431038797242,
+        11.685228921246157
+      ],
+      "prices": [
+        0.0,
+        11.743877377299794,
+        99.44517033921302
+      ],
+      "allowances": [
+        [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        [
+          8.739857800903367,
+          15.302627991845293,
+          0.0,
+          10.072013285549097,
+          5.875530461372092e-10
+        ],
+        [
+          0.0,
+          2.7655783134134646,
+          0.0,
+          129.20154886604584,
+          19.2459351758957
+        ]
+      ]
+    }
+  ]
+}

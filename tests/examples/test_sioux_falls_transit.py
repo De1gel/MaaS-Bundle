@@ -1,0 +1,66 @@
+"""Line-based Sioux Falls instance: network structure, times and oracle."""
+
+import networkx as nx
+import numpy as np
+import pytest
+
+from maas_bundle.examples import sioux_falls_transit as transit
+from maas_bundle.oracle.network import build_network_route_value_oracle
+
+CONFIG = transit.DEFAULT_TRANSIT_CONFIG
+
+
+def test_lines_match_the_source_tables() -> None:
+    assert len(transit.TRANSIT_LINES) == 10
+    assert sum(len(times) for *_, times in transit.TRANSIT_LINES) == 50
+    assert [mode for _, mode, *_ in transit.TRANSIT_LINES] == ["metro"] * 6 + ["bus"] * 4
+    for _, _, frequency, stops, times in transit.TRANSIT_LINES:
+        assert len(stops) == len(times) + 1 and frequency > 0
+
+
+def test_graph_times_follow_the_configured_rules() -> None:
+    graph = transit.build_transit_graph(CONFIG)
+    # Road link 1-2 takes 6 source units, hence 3.6 minutes by car.
+    assert graph[("car", 1)][("car", 2)][0]["travel_time"] == pytest.approx(3.6)
+    assert graph[("bike", 1)][("bike", 2)][0]["travel_time"] == pytest.approx(9.0)
+    assert graph[1][2][0]["travel_time"] == pytest.approx(18.0)
+    assert graph[1][2][0]["mode_index"] is None
+    # Line 1 is a metro with 10 vehicles/hour: 3-minute wait, 3.6 minutes from 4 to 11.
+    stop = ("line", 1, 0, 4)
+    assert graph[4][stop][0]["travel_time"] == pytest.approx(3.0)
+    assert graph[stop][("line", 1, 0, 11)][0]["travel_time"] == pytest.approx(3.6)
+    assert graph[stop][("line", 1, 0, 11)][0]["mode_index"] == 1
+    # Line 7 is a bus with 20 vehicles/hour, 1.5 times the source running time.
+    stop = ("line", 7, 1, 6)
+    assert graph[6][stop][0]["travel_time"] == pytest.approx(1.5)
+    assert graph[stop][("line", 7, 1, 2)][0]["travel_time"] == pytest.approx(1.5 * 3.0)
+    priced = [edge["mode_index"] for *_, edge in graph.edges(data=True)]
+    assert priced.count(0) == 2 * 26 and priced.count(1) == 2 * 24 and priced.count(2) == 76
+
+
+def test_oracle_reproduces_shortest_generalized_cost() -> None:
+    graph = transit.weighted_transit_graph(1, CONFIG)
+    tariffs = np.asarray(CONFIG.payg_usd_per_unit)
+    oracle = build_network_route_value_oracle(graph, 1, 20, tariffs)
+    vertices = oracle.vertices
+    assert vertices.shape[1] == 4
+    assert np.all(vertices[:, 1:] >= -1e-9) and np.all(vertices[:, 1:] <= tariffs + 1e-9)
+    weighted = nx.DiGraph()
+    for tail, head, edge in graph.edges(data=True):
+        mode = edge["mode_index"]
+        cost = edge["generalized_cost"] + (0.0 if mode is None else tariffs[mode])
+        if not weighted.has_edge(tail, head) or cost < weighted[tail][head]["weight"]:
+            weighted.add_edge(tail, head, weight=cost)
+    payg_cost = nx.shortest_path_length(weighted, 1, 20, weight="weight")
+    # With no allowance the trip cost is the largest pi over vertices with omega = tariff.
+    at_tariff = vertices[np.all(np.abs(vertices[:, 1:] - tariffs) <= 1e-9, axis=1)]
+    assert at_tariff[:, 0].max() == pytest.approx(payg_cost)
+
+
+def test_signature_changes_with_times_and_fares() -> None:
+    from dataclasses import replace
+
+    base = transit.transit_geometry_signature(CONFIG)
+    assert transit.transit_geometry_signature(replace(CONFIG, bus_time_factor=1.2)) != base
+    assert transit.transit_geometry_signature(replace(CONFIG, bike_fare_usd_per_link=0.0)) != base
+    assert transit.transit_geometry_signature(replace(CONFIG, provision_usd_per_unit=(1, 1, 1))) == base

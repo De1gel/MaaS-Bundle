@@ -181,3 +181,31 @@ def test_problem_rejects_ragged_oracle_rows() -> None:
 def test_problem_rejects_menu_incompatible_with_model(menu, message) -> None:
     with pytest.raises(ValueError, match=message):
         _example_problem().evaluate_valuations(menu)
+
+
+def test_identical_traveler_classes_share_one_oracle_evaluation(monkeypatch) -> None:
+    law = UniformDemandDistribution(0, 2)
+    problem = BundleDesignProblem(
+        traveler_weights=np.ones(3),
+        unit_allowance_cost=np.array([0.2]),
+        # Equal vertices in distinct objects, and one different demand law.
+        route_oracles=tuple((RouteValueOracle([[0, 0], [2, 0.5]]),) * 2 for _ in range(3)),
+        demand_distributions=(
+            law,
+            UniformDemandDistribution(0, 2),
+            UniformDemandDistribution(0, 3),
+        ),
+    )
+    assert problem.valuation_class(0, 1) == problem.valuation_class(1, 1)
+    assert problem.valuation_class(0, 1) != problem.valuation_class(2, 1)
+    original = RouteValueOracle.expected_valuation
+    calls = []
+
+    def counted(self, allowance, distribution, **kwargs):
+        calls.append(distribution.upper)
+        return original(self, allowance, distribution, **kwargs)
+
+    monkeypatch.setattr(RouteValueOracle, "expected_valuation", counted)
+    valuation = problem.evaluate_valuations(BundleMenu(np.array([0, 1]), np.array([[0], [0.5]])))
+    assert sorted(calls) == [2, 2, 3, 3]
+    np.testing.assert_array_equal(valuation.route_values[0], valuation.route_values[1])

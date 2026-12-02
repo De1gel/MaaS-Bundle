@@ -97,7 +97,9 @@ def main():
         history = run["candidate_region_history"]
         metrics = run["candidate_metrics"]
         assert len(history) == metrics["regions"]
-        assert len(history) - 1 == metrics["assignment_changes"]
+        # A region entered through an equal-margin boundary trial is a
+        # transition as well; it is counted separately in the run metrics.
+        assert len(history) - 1 == metrics["assignment_changes"] + metrics["boundary_trials"]
         assert len({row["assumed_assignment_sha256"] for row in history}) == len(history)
         assert (
             sum(row["generation_iterations"] for row in history) == metrics["generation_iterations"]
@@ -124,10 +126,10 @@ def main():
             )
             offset += rounds
 
-    transitions = [run["candidate_metrics"]["assignment_changes"] for _, run in completed]
+    transitions = [len(run["candidate_region_history"]) - 1 for _, run in completed]
     rounds = [row["cg_rounds_including_initial"] for row in regional_rows]
     selected_id, selected = max(
-        completed, key=lambda pair: pair[1]["candidate_metrics"]["assignment_changes"]
+        completed, key=lambda pair: len(pair[1]["candidate_region_history"])
     )
     history = selected["candidate_region_history"]
     selected_rows = [row for row in regional_rows if row["start"] == selected_id]

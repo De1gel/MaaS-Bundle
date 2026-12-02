@@ -20,7 +20,9 @@ def build_network_route_value_oracle(
 ) -> RouteValueOracle:
     """Enumerate every dual vertex without enumerating all modal paths.
 
-    Arc attributes are ``generalized_cost`` and ``mode_index``. Start with one
+    Arc attributes are ``generalized_cost`` and ``mode_index``. An arc whose
+    ``mode_index`` is ``None`` (walking, waiting, access) consumes no allowance
+    and may have zero cost. Start with one
     valid route inequality, enumerate the bounded outer polytope, and separate
     every vertex with a shortest-path oracle. When every vertex passes, the
     outer polytope equals the complete route-dual polytope to ``tolerance``:
@@ -39,7 +41,10 @@ def build_network_route_value_oracle(
     alternatives = {}
     for tail, head, edge in graph.edges(data=True):
         cost, mode = float(edge["generalized_cost"]), edge["mode_index"]
-        if not np.isfinite(cost) or cost <= 0 or not 0 <= mode < tariffs.size:
+        if mode is None:
+            if not np.isfinite(cost) or cost < 0:
+                raise ValueError("unpriced arcs require finite nonnegative costs")
+        elif not np.isfinite(cost) or cost <= 0 or not 0 <= mode < tariffs.size:
             raise ValueError("modal arcs require positive costs and valid mode indices")
         alternatives.setdefault((tail, head), []).append((cost, mode))
 
@@ -47,15 +52,19 @@ def build_network_route_value_oracle(
         weighted = nx.DiGraph()
         weighted.add_nodes_from(graph.nodes)
         for (tail, head), options in alternatives.items():
-            cost, mode = min(options, key=lambda item: item[0] + omega[item[1]])
-            weighted.add_edge(tail, head, weight=cost + omega[mode], cost=cost, mode=mode)
+            cost, mode, price = min(
+                ((c, m, 0.0 if m is None else omega[m]) for c, m in options),
+                key=lambda item: item[0] + item[2],
+            )
+            weighted.add_edge(tail, head, weight=cost + price, cost=cost, mode=mode)
         path = nx.shortest_path(weighted, origin, destination, weight="weight")
         usage = np.zeros(tariffs.size)
         baseline = 0.0
         for tail, head in nx.utils.pairwise(path):
             edge = weighted.edges[tail, head]
             baseline += edge["cost"]
-            usage[edge["mode"]] += 1
+            if edge["mode"] is not None:
+                usage[edge["mode"]] += 1
         return baseline, usage
 
     baseline, usage = shortest_route(np.zeros(tariffs.size))

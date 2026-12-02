@@ -192,7 +192,10 @@ def affine_lower_and_corner_upper(oracle, allowance, distribution):
     actual max-of-all-vertices values dominate the convex route value in mu.
     This avoids assuming that an arbitrary boundary subgradient is smooth.
     """
-    phi = oracle.for_allowance(allowance)
+    # Only the envelope on the demand support enters the bounds below.
+    phi = oracle.for_allowance(
+        allowance, valid_interval=(distribution.lower, distribution.upper)
+    )
     intercept, omega = 0.0, np.zeros(oracle.mode_count)
     for j, vertex in enumerate(phi.active_vertex_indices):
         lower = phi.breakpoints[j]

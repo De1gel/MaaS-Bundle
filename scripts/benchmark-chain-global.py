@@ -165,7 +165,8 @@ class SpatialSearch:
 
     def evaluate(self, i, b, allowance):
         allowance = np.asarray(allowance, dtype=float)
-        key = i, b, allowance.tobytes()
+        # Travelers with the same vertices and demand law share one entry.
+        key = self.p.valuation_class(i, b), b, allowance.tobytes()
         if key not in self.cache:
             c, gradient, upper = _H.affine_lower_and_corner_upper(
                 self.p.route_oracles[i][b], allowance, self.p.demand_distributions[i]

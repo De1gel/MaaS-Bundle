@@ -1,0 +1,301 @@
+"""Sioux Falls instance with line-based bus and metro services, car, bike and walk.
+
+Road network and OD table: Transportation Networks for Research (TNTP), as in
+``sioux_falls.py``. Transit lines (stops, hourly frequency, stop-to-stop running
+time in TNTP time units): the ``siouxfalls`` case of Open-TNM
+(https://github.com/junxie016/Open-TNM), as distributed in
+https://github.com/De1gel/Joint_bundle_path_user_equilibrium (``shape.txt`` and
+``transit.txt``). The source labels all ten lines as buses; treating the six
+low-frequency, high-capacity lines as metro is a choice made here. Lines run in
+both directions. Walking takes five times the road free-flow time (the ratio in
+the source ``walk.txt``) and cycling half the walking time (the source code's
+rule); both are available on every road link. Fares, costs, values of time and
+trip-frequency distributions are synthetic.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from time import perf_counter
+
+import networkx as nx
+import numpy as np
+
+from maas_bundle.design.menu import BundleMenu
+from maas_bundle.design.problem import BundleDesignProblem
+from maas_bundle.examples.sioux_falls import (
+    NODE_COUNT,
+    build_sioux_falls_graph,
+    sioux_falls_od_matrix,
+)
+from maas_bundle.examples.sioux_falls_config import TNTP_TIME_TO_MINUTES
+from maas_bundle.oracle.demand_distribution import (
+    TriangularDemandDistribution,
+    UniformDemandDistribution,
+)
+from maas_bundle.oracle.network import build_network_route_value_oracle
+from maas_bundle.oracle.vertex_cache import load_vertex_cache, save_vertex_cache
+
+TRANSIT_MODE_NAMES = ("bus", "metro", "car")
+DEFAULT_TRANSIT_VERTEX_CACHE = "results/sioux_falls_transit/dual_vertices.npz"
+
+# (line id, mode, vehicles per hour, stops, stop-to-stop time in TNTP units).
+TRANSIT_LINES = (
+    (1, "metro", 10.0, (4, 11, 23, 24), (6, 8, 2)),
+    (2, "metro", 10.0, (1, 3, 12, 13, 24), (4, 4, 3, 4)),
+    (3, "metro", 10.0, (11, 14, 23, 24, 13), (4, 4, 2, 4)),
+    (4, "metro", 12.0, (8, 20, 21, 22, 23), (11, 6, 2, 4)),
+    (5, "metro", 10.0, (7, 8, 16, 18, 20), (3, 5, 3, 4)),
+    (6, "metro", 10.0, (14, 15, 19, 20, 22, 23), (5, 3, 4, 5, 4)),
+    (7, "bus", 20.0, (2, 6, 8, 9, 10, 11, 12), (5, 2, 10, 3, 5, 6)),
+    (8, "bus", 20.0, (4, 5, 9, 10, 17, 19, 20), (2, 5, 3, 8, 2, 4)),
+    (9, "bus", 20.0, (10, 16, 17, 19, 20, 21, 24), (4, 2, 2, 4, 6, 3)),
+    (10, "bus", 20.0, (1, 3, 4, 5, 9, 10, 15, 19, 20), (4, 4, 2, 5, 3, 6, 3, 4)),
+)
+
+
+@dataclass(frozen=True)
+class TransitSiouxFallsConfig:
+    """Instance parameters. One allowance unit pays one line segment or road link."""
+
+    version: str = "sioux-falls-transit-lines-v1"
+    segment_shares: tuple[float, float] = (0.45, 0.55)
+    value_of_time_usd_per_minute: tuple[float, float] = (0.18, 0.32)
+    preference_usd_per_unit: tuple[tuple[float, ...], ...] = (
+        (0.02, 0.04, 0.08),
+        (0.08, 0.065, 0.04),
+    )
+    # Multipliers of the source time: line running time for bus and metro,
+    # road free-flow time for car, bike and walk.
+    bus_time_factor: float = 1.5
+    metro_time_factor: float = 1.0
+    car_time_factor: float = 1.0
+    bike_time_factor: float = 2.5
+    walk_time_factor: float = 5.0
+    car_pickup_minutes: float = 3.0
+    bike_access_minutes: float = 2.0
+    bike_fare_usd_per_link: float = 0.15
+    payg_usd_per_unit: tuple[float, ...] = (0.30, 0.50, 0.70)
+    provision_usd_per_unit: tuple[float, ...] = (0.05, 0.08, 0.45)
+    low_frequency_trips_per_month: tuple[float, float] = (8.0, 20.0)
+    high_frequency_trips_per_month: tuple[float, float, float] = (20.0, 32.0, 44.0)
+    initial_prices_usd_per_month: tuple[float, float, float] = (0.0, 4.0, 10.0)
+    initial_allowances_units_per_month: tuple[tuple[float, ...], ...] = (
+        (0.0, 0.0, 0.0),
+        (15.0, 5.0, 0.0),
+        (25.0, 15.0, 10.0),
+    )
+    sampled_price_bounds_usd_per_month: tuple[float, float] = (1.0, 20.0)
+    sampled_basic_allowance_bounds_units_per_month: tuple[float, float] = (0.0, 30.0)
+    sampled_premium_increment_bounds_units_per_month: tuple[float, float] = (0.0, 40.0)
+
+    def metadata(self) -> dict[str, object]:
+        return {
+            "parameters": asdict(self),
+            "mode_order": list(TRANSIT_MODE_NAMES),
+            "transit_lines": [list(map(list, (line[3], line[4]))) for line in TRANSIT_LINES],
+            "mode_availability": (
+                "bus and metro on ten two-way lines; car, bike and walk on every road link; "
+                "bike and walk are outside the bundles"
+            ),
+            "waiting": "half the headway at every boarding",
+            "allowance_unit": "one line segment (bus, metro) or one road link (car)",
+            "synthetic_parameters": "fares, costs, values of time, trip frequencies",
+        }
+
+
+DEFAULT_TRANSIT_CONFIG = TransitSiouxFallsConfig()
+
+
+def build_transit_graph(config: TransitSiouxFallsConfig = DEFAULT_TRANSIT_CONFIG) -> nx.MultiDiGraph:
+    """Layered graph: physical nodes, one layer per line direction, car and bike layers.
+
+    ``travel_time`` is in minutes, ``fare`` is an out-of-bundle charge in USD and
+    ``mode_index`` is the bundle mode consumed, or ``None``.
+    """
+
+    graph = nx.MultiDiGraph()
+    graph.add_nodes_from(range(1, NODE_COUNT + 1))
+
+    def add(tail, head, minutes, mode=None, fare=0.0):
+        graph.add_edge(tail, head, travel_time=minutes, mode_index=mode, fare=fare)
+
+    for tail, head, edge in build_sioux_falls_graph().edges(data=True):
+        minutes = edge["free_flow_time"]
+        add(tail, head, config.walk_time_factor * minutes)
+        add(("car", tail), ("car", head), config.car_time_factor * minutes, 2)
+        add(
+            ("bike", tail),
+            ("bike", head),
+            config.bike_time_factor * minutes,
+            fare=config.bike_fare_usd_per_link,
+        )
+    for node in range(1, NODE_COUNT + 1):
+        add(node, ("car", node), config.car_pickup_minutes)
+        add(("car", node), node, 0.0)
+        add(node, ("bike", node), config.bike_access_minutes)
+        add(("bike", node), node, 0.0)
+    factors = {"bus": config.bus_time_factor, "metro": config.metro_time_factor}
+    for line, mode, frequency, stops, times in TRANSIT_LINES:
+        wait = 30.0 / frequency
+        for direction, (path, running) in enumerate(
+            ((stops, times), (stops[::-1], times[::-1]))
+        ):
+            layer = [("line", line, direction, stop) for stop in path]
+            for stop, node in zip(path, layer, strict=True):
+                add(stop, node, wait)
+                add(node, stop, 0.0)
+            for tail, head, units in zip(layer[:-1], layer[1:], running, strict=True):
+                add(
+                    tail,
+                    head,
+                    factors[mode] * TNTP_TIME_TO_MINUTES * units,
+                    TRANSIT_MODE_NAMES.index(mode),
+                )
+    return graph
+
+
+def transit_geometry_signature(config: TransitSiouxFallsConfig = DEFAULT_TRANSIT_CONFIG) -> str:
+    """Hash everything that changes the dual vertices."""
+
+    graph = build_transit_graph(config)
+    geometry = {
+        "schema": "line-based-transit-v1",
+        "arcs": sorted(
+            (repr(tail), repr(head), edge["travel_time"], edge["mode_index"], edge["fare"])
+            for tail, head, edge in graph.edges(data=True)
+        ),
+        "value_of_time": config.value_of_time_usd_per_minute,
+        "preferences": config.preference_usd_per_unit,
+        "tariffs": config.payg_usd_per_unit,
+    }
+    return hashlib.sha256(json.dumps(geometry, sort_keys=True).encode()).hexdigest()
+
+
+def weighted_transit_graph(
+    segment: int, config: TransitSiouxFallsConfig = DEFAULT_TRANSIT_CONFIG
+) -> nx.MultiDiGraph:
+    """Attach the segment's generalized cost (time, preference, out-of-bundle fare)."""
+
+    graph = build_transit_graph(config)
+    beta = config.value_of_time_usd_per_minute[segment]
+    preference = config.preference_usd_per_unit[segment]
+    for _, _, edge in graph.edges(data=True):
+        mode = edge["mode_index"]
+        edge["generalized_cost"] = (
+            beta * edge["travel_time"] + edge["fare"] + (0.0 if mode is None else preference[mode])
+        )
+    return graph
+
+
+def transit_od_pairs() -> list[tuple[float, int, int]]:
+    """Positive TNTP OD pairs as (flow, origin, destination), largest first."""
+
+    demand = sioux_falls_od_matrix()
+    pairs = [
+        (float(demand[o, d]), o + 1, d + 1) for o, d in zip(*np.nonzero(demand), strict=True)
+    ]
+    return sorted(pairs, key=lambda item: (-item[0], item[1], item[2]))
+
+
+def preprocess_transit_oracles(
+    output_path=DEFAULT_TRANSIT_VERTEX_CACHE,
+    *,
+    config: TransitSiouxFallsConfig = DEFAULT_TRANSIT_CONFIG,
+    progress=None,
+) -> dict[str, object]:
+    """Enumerate and save the dual vertices of every OD pair and segment."""
+
+    started = perf_counter()
+    signature = transit_geometry_signature(config)
+    path = Path(output_path)
+    mode_count = len(TRANSIT_MODE_NAMES)
+    oracles = (
+        load_vertex_cache(path, signature=signature, mode_count=mode_count)
+        if path.exists()
+        else {}
+    )
+    graphs = [weighted_transit_graph(segment, config) for segment in range(2)]
+    pairs = transit_od_pairs()
+    metadata = {"experiment": config.metadata(), "complete": False}
+    for number, (_, origin, destination) in enumerate(pairs, 1):
+        for segment, graph in enumerate(graphs):
+            if (origin, destination, segment) not in oracles:
+                oracles[origin, destination, segment] = build_network_route_value_oracle(
+                    graph, origin, destination, config.payg_usd_per_unit
+                )
+        if number % 25 == 0 or number == len(pairs):
+            metadata["complete"] = number == len(pairs)
+            save_vertex_cache(path, oracles, signature=signature, metadata=metadata)
+            if progress is not None:
+                progress(f"{number}/{len(pairs)} OD pairs")
+    counts = [oracle.vertex_count for oracle in oracles.values()]
+    return {
+        "cache_path": str(path),
+        "geometry_signature": signature,
+        "positive_od_pairs": len(pairs),
+        "traveler_types": len(oracles),
+        "mode_count": mode_count,
+        "total_vertices": sum(counts),
+        "maximum_vertices": max(counts),
+        "preprocessing_seconds": perf_counter() - started,
+    }
+
+
+def build_transit_problem(
+    *,
+    oracle_cache_path: str | Path = DEFAULT_TRANSIT_VERTEX_CACHE,
+    config: TransitSiouxFallsConfig = DEFAULT_TRANSIT_CONFIG,
+) -> BundleDesignProblem:
+    """Two traveler segments per positive OD pair, weighted by TNTP OD flow."""
+
+    cached = load_vertex_cache(
+        oracle_cache_path,
+        signature=transit_geometry_signature(config),
+        mode_count=len(TRANSIT_MODE_NAMES),
+    )
+    pairs = transit_od_pairs()
+    total = sum(flow for flow, _, _ in pairs)
+    weights, oracles, distributions = [], [], []
+    for flow, origin, destination in pairs:
+        for segment, share in enumerate(config.segment_shares):
+            oracle = cached[origin, destination, segment]
+            weights.append(share * flow / total)
+            oracles.append((oracle, oracle, oracle))
+            distributions.append(
+                UniformDemandDistribution(*config.low_frequency_trips_per_month)
+                if segment == 0
+                else TriangularDemandDistribution(*config.high_frequency_trips_per_month)
+            )
+    return BundleDesignProblem(
+        traveler_weights=np.asarray(weights),
+        unit_allowance_cost=np.asarray(config.provision_usd_per_unit),
+        route_oracles=tuple(oracles),
+        demand_distributions=tuple(distributions),
+    )
+
+
+def initial_transit_menu(config: TransitSiouxFallsConfig = DEFAULT_TRANSIT_CONFIG) -> BundleMenu:
+    return BundleMenu(
+        prices=np.asarray(config.initial_prices_usd_per_month),
+        allowances=np.asarray(config.initial_allowances_units_per_month),
+    )
+
+
+def draw_transit_menu(
+    random: np.random.Generator, config: TransitSiouxFallsConfig = DEFAULT_TRANSIT_CONFIG
+) -> BundleMenu:
+    """Draw one PAYG/basic/premium menu without screening."""
+
+    count = len(TRANSIT_MODE_NAMES)
+    prices = np.concatenate(
+        ([0.0], np.sort(random.uniform(*config.sampled_price_bounds_usd_per_month, size=2)))
+    )
+    basic = random.uniform(*config.sampled_basic_allowance_bounds_units_per_month, size=count)
+    premium = basic + random.uniform(
+        *config.sampled_premium_increment_bounds_units_per_month, size=count
+    )
+    return BundleMenu(prices=prices, allowances=np.vstack((np.zeros(count), basic, premium)))
