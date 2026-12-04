@@ -59,9 +59,15 @@ TRANSIT_LINES = (
 
 @dataclass(frozen=True)
 class TransitSiouxFallsConfig:
-    """Instance parameters. One allowance unit pays one line segment or road link."""
+    """Instance parameters. One car allowance unit pays one road link.
+
+    ``transit_fare_basis`` sets what one bus or metro unit pays: ``"segment"`` is one
+    stop-to-stop segment of a line, ``"boarding"`` is one boarding, so that a ride
+    without a transfer uses one unit whatever its length.
+    """
 
     version: str = "sioux-falls-transit-lines-v1"
+    transit_fare_basis: str = "segment"
     segment_shares: tuple[float, float] = (0.45, 0.55)
     value_of_time_usd_per_minute: tuple[float, float] = (0.18, 0.32)
     preference_usd_per_unit: tuple[tuple[float, ...], ...] = (
@@ -92,6 +98,10 @@ class TransitSiouxFallsConfig:
     sampled_basic_allowance_bounds_units_per_month: tuple[float, float] = (0.0, 30.0)
     sampled_premium_increment_bounds_units_per_month: tuple[float, float] = (0.0, 40.0)
 
+    def __post_init__(self) -> None:
+        if self.transit_fare_basis not in ("segment", "boarding"):
+            raise ValueError("transit_fare_basis must be 'segment' or 'boarding'")
+
     def metadata(self) -> dict[str, object]:
         return {
             "parameters": asdict(self),
@@ -102,19 +112,35 @@ class TransitSiouxFallsConfig:
                 "bike and walk are outside the bundles"
             ),
             "waiting": "half the headway at every boarding",
-            "allowance_unit": "one line segment (bus, metro) or one road link (car)",
+            "allowance_unit": (
+                "one boarding (bus, metro) or one road link (car)"
+                if self.transit_fare_basis == "boarding"
+                else "one line segment (bus, metro) or one road link (car)"
+            ),
             "synthetic_parameters": "fares, costs, values of time, trip frequencies",
         }
 
 
 DEFAULT_TRANSIT_CONFIG = TransitSiouxFallsConfig()
 
+# Bus and metro charged per boarding. Under the segment fares a ride covers about
+# 1.6 bus or 1.4 metro segments on PAYG shortest paths, so the per-boarding fares and
+# provision costs are the segment values scaled by these factors and rounded.
+BOARDING_TRANSIT_CONFIG = TransitSiouxFallsConfig(
+    version="sioux-falls-transit-lines-boarding-v1",
+    transit_fare_basis="boarding",
+    payg_usd_per_unit=(0.50, 0.70, 0.70),
+    provision_usd_per_unit=(0.08, 0.11, 0.45),
+)
+BOARDING_TRANSIT_VERTEX_CACHE = "results/sioux_falls_transit_boarding/dual_vertices.npz"
+
 
 def build_transit_graph(config: TransitSiouxFallsConfig = DEFAULT_TRANSIT_CONFIG) -> nx.MultiDiGraph:
     """Layered graph: physical nodes, one layer per line direction, car and bike layers.
 
     ``travel_time`` is in minutes, ``fare`` is an out-of-bundle charge in USD and
-    ``mode_index`` is the bundle mode consumed, or ``None``.
+    ``mode_index`` is the bundle mode consumed, or ``None``. Bus and metro units are
+    consumed on the line segments or on the boarding arcs, by ``transit_fare_basis``.
     """
 
     graph = nx.MultiDiGraph()
@@ -139,21 +165,23 @@ def build_transit_graph(config: TransitSiouxFallsConfig = DEFAULT_TRANSIT_CONFIG
         add(node, ("bike", node), config.bike_access_minutes)
         add(("bike", node), node, 0.0)
     factors = {"bus": config.bus_time_factor, "metro": config.metro_time_factor}
+    per_boarding = config.transit_fare_basis == "boarding"
     for line, mode, frequency, stops, times in TRANSIT_LINES:
         wait = 30.0 / frequency
         for direction, (path, running) in enumerate(
             ((stops, times), (stops[::-1], times[::-1]))
         ):
             layer = [("line", line, direction, stop) for stop in path]
+            index = TRANSIT_MODE_NAMES.index(mode)
             for stop, node in zip(path, layer, strict=True):
-                add(stop, node, wait)
+                add(stop, node, wait, index if per_boarding else None)
                 add(node, stop, 0.0)
             for tail, head, units in zip(layer[:-1], layer[1:], running, strict=True):
                 add(
                     tail,
                     head,
                     factors[mode] * TNTP_TIME_TO_MINUTES * units,
-                    TRANSIT_MODE_NAMES.index(mode),
+                    None if per_boarding else index,
                 )
     return graph
 

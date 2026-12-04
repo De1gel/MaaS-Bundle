@@ -20,6 +20,7 @@ from maas_bundle.design.regional import ScipyRegionalSolver
 from maas_bundle.examples.sioux_falls import build_sioux_falls_problem, initial_sioux_falls_menu
 from maas_bundle.examples.sioux_falls_config import DEFAULT_SIOUX_FALLS_CONFIG
 from maas_bundle.examples.sioux_falls_transit import (
+    BOARDING_TRANSIT_CONFIG,
     DEFAULT_TRANSIT_CONFIG,
     build_transit_problem,
     draw_transit_menu,
@@ -35,8 +36,9 @@ def main():
     parser = argparse.ArgumentParser(__doc__)
     parser.add_argument("--oracle-cache", default=DEFAULT_VERTEX_CACHE)
     parser.add_argument(
-        "--instance", choices=("five-mode", "transit"), default="five-mode",
-        help="five overlapping modes, or line-based bus and metro with car",
+        "--instance", choices=("five-mode", "transit", "transit-boarding"), default="five-mode",
+        help="five overlapping modes, or line-based bus and metro with car "
+        "(fares per line segment, or per boarding)",
     )
     parser.add_argument(
         "--output", default="results/sioux_falls_five_modes/design_exploratory.json"
@@ -81,13 +83,17 @@ def main():
         parser.error("restart counts must be nonnegative")
     search_restarts = args.search_restarts if not args.no_recovery else 0
     started = perf_counter()
-    if args.instance == "transit":
-        experiment = DEFAULT_TRANSIT_CONFIG
-        problem = build_transit_problem(oracle_cache_path=args.oracle_cache)
-        menu = initial_transit_menu()
+    if args.instance in ("transit", "transit-boarding"):
+        experiment = (
+            BOARDING_TRANSIT_CONFIG if args.instance == "transit-boarding" else DEFAULT_TRANSIT_CONFIG
+        )
+        problem = build_transit_problem(oracle_cache_path=args.oracle_cache, config=experiment)
+        menu = initial_transit_menu(experiment)
         if args.seed is not None:
             random = np.random.default_rng(args.seed)
-            menu = sample_profitable_menus(problem, lambda: draw_transit_menu(random), 1)[0]
+            menu = sample_profitable_menus(
+                problem, lambda: draw_transit_menu(random, experiment), 1
+            )[0]
     else:
         experiment = DEFAULT_SIOUX_FALLS_CONFIG
         problem = build_sioux_falls_problem(oracle_cache_path=args.oracle_cache)

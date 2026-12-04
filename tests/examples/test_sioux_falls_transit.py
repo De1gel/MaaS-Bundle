@@ -64,3 +64,26 @@ def test_signature_changes_with_times_and_fares() -> None:
     assert transit.transit_geometry_signature(replace(CONFIG, bus_time_factor=1.2)) != base
     assert transit.transit_geometry_signature(replace(CONFIG, bike_fare_usd_per_link=0.0)) != base
     assert transit.transit_geometry_signature(replace(CONFIG, provision_usd_per_unit=(1, 1, 1))) == base
+
+
+def test_boarding_basis_charges_one_unit_per_ride() -> None:
+    config = transit.BOARDING_TRANSIT_CONFIG
+    graph = transit.build_transit_graph(config)
+    # The unit is consumed on the boarding arc and not on the line segments.
+    stop = ("line", 7, 1, 6)
+    assert graph[6][stop][0]["mode_index"] == 0
+    assert graph[stop][("line", 7, 1, 2)][0]["mode_index"] is None
+    assert graph[stop][6][0]["mode_index"] is None
+    priced = [edge["mode_index"] for *_, edge in graph.edges(data=True)]
+    # One boarding arc per stop and direction: 30 bus stops and 30 metro stops.
+    assert priced.count(0) == 2 * 30 and priced.count(1) == 2 * 30 and priced.count(2) == 76
+    assert transit.transit_geometry_signature(config) != transit.transit_geometry_signature(CONFIG)
+    # A ride over several segments of one line uses one unit: bus line 9 from 10 to 17.
+    weighted = transit.weighted_transit_graph(0, config)
+    oracle = build_network_route_value_oracle(
+        weighted, 10, 17, np.asarray(config.payg_usd_per_unit)
+    )
+    assert oracle.vertex_count >= 1
+    with pytest.raises(ValueError):
+        transit.TransitSiouxFallsConfig(transit_fare_basis="distance")
+

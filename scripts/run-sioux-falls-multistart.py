@@ -30,7 +30,7 @@ def main():
     )
     parser.add_argument("--solver-fallback", action="store_true")
     parser.add_argument("--regional-solver", choices=("slsqp", "ccp"), default="slsqp")
-    parser.add_argument("--instance", choices=("five-mode", "transit"), default="five-mode")
+    parser.add_argument("--instance", choices=("five-mode", "transit", "transit-boarding"), default="five-mode")
     parser.add_argument(
         "--oracle-cache", default="results/sioux_falls_five_modes/dual_vertices.npz"
     )
