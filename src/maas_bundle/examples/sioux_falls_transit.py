@@ -123,16 +123,21 @@ class TransitSiouxFallsConfig:
 
 DEFAULT_TRANSIT_CONFIG = TransitSiouxFallsConfig()
 
-# Bus and metro charged per boarding. Under the segment fares a ride covers about
-# 1.6 bus or 1.4 metro segments on PAYG shortest paths, so the per-boarding fares and
-# provision costs are the segment values scaled by these factors and rounded.
+# Bus and metro charged per boarding, with amounts at the level of a mid-size US city:
+# 2.00 and 2.75 USD per ride, 2.50 USD per road link by car (ride-hailing) and 0.50 USD
+# per road link by shared bike. The platform pays operators 40% of the fare for bus
+# and metro and 70% for car.
 BOARDING_TRANSIT_CONFIG = TransitSiouxFallsConfig(
-    version="sioux-falls-transit-lines-boarding-v1",
+    version="sioux-falls-transit-lines-boarding-v2",
     transit_fare_basis="boarding",
-    payg_usd_per_unit=(0.50, 0.70, 0.70),
-    provision_usd_per_unit=(0.08, 0.11, 0.45),
+    preference_usd_per_unit=((0.10, 0.15, 0.30), (0.30, 0.25, 0.15)),
+    bike_fare_usd_per_link=0.50,
+    payg_usd_per_unit=(2.00, 2.75, 2.50),
+    provision_usd_per_unit=(0.80, 1.10, 1.75),
+    initial_prices_usd_per_month=(0.0, 15.0, 40.0),
+    sampled_price_bounds_usd_per_month=(5.0, 80.0),
 )
-BOARDING_TRANSIT_VERTEX_CACHE = "results/sioux_falls_transit_boarding/dual_vertices.npz"
+BOARDING_TRANSIT_VERTEX_CACHE = "results/sioux_falls_transit_boarding/dual_vertices_v2.npz"
 
 
 def build_transit_graph(config: TransitSiouxFallsConfig = DEFAULT_TRANSIT_CONFIG) -> nx.MultiDiGraph:
