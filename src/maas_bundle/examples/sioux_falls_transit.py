@@ -82,6 +82,8 @@ class TransitSiouxFallsConfig:
     bike_time_factor: float = 2.5
     walk_time_factor: float = 5.0
     car_pickup_minutes: float = 3.0
+    # Buses per hour on every bus line; ``None`` keeps the source frequencies.
+    bus_frequency_per_hour: float | None = None
     # If true, the pickup consumes one car unit: a base fare equal to the link fare.
     car_pickup_uses_unit: bool = False
     bike_access_minutes: float = 2.0
@@ -150,24 +152,27 @@ DEFAULT_TRANSIT_CONFIG = TransitSiouxFallsConfig()
 # 2.00 and 2.75 USD per ride. Car is ride-hailing: 3.00 USD at pickup (base fare) plus
 # 3.00 USD per road link, each one allowance unit. Shared bike is a fourth bundle mode
 # at 0.50 USD per road link. The platform pays operators 40% of the fare for bus, metro
-# and bike and 70% for car.
+# and bike and 70% for car. Buses run every 10 minutes (the source has 3 minutes, more
+# frequent than its metro lines at 5 to 6 minutes). The fixed initial menu is priced at
+# about 70% of the PAYG value of its allowances.
 BOARDING_TRANSIT_CONFIG = TransitSiouxFallsConfig(
-    version="sioux-falls-transit-lines-boarding-v5",
+    version="sioux-falls-transit-lines-boarding-v6",
+    bus_frequency_per_hour=6.0,
     transit_fare_basis="boarding",
     car_pickup_uses_unit=True,
     bike_in_bundle=True,
     preference_usd_per_unit=((0.10, 0.15, 0.30, 0.05), (0.30, 0.25, 0.15, 0.20)),
     payg_usd_per_unit=(2.00, 2.75, 3.00, 0.50),
     provision_usd_per_unit=(0.80, 1.10, 2.10, 0.20),
-    initial_prices_usd_per_month=(0.0, 15.0, 40.0),
+    initial_prices_usd_per_month=(0.0, 35.0, 90.0),
     initial_allowances_units_per_month=(
         (0.0, 0.0, 0.0, 0.0),
         (15.0, 5.0, 0.0, 10.0),
         (25.0, 15.0, 10.0, 20.0),
     ),
-    sampled_price_bounds_usd_per_month=(5.0, 80.0),
+    sampled_price_bounds_usd_per_month=(10.0, 150.0),
 )
-BOARDING_TRANSIT_VERTEX_CACHE = "results/sioux_falls_transit_boarding/dual_vertices_v5.npz"
+BOARDING_TRANSIT_VERTEX_CACHE = "results/sioux_falls_transit_boarding/dual_vertices_v6.npz"
 
 
 def build_transit_graph(config: TransitSiouxFallsConfig = DEFAULT_TRANSIT_CONFIG) -> nx.MultiDiGraph:
@@ -203,6 +208,8 @@ def build_transit_graph(config: TransitSiouxFallsConfig = DEFAULT_TRANSIT_CONFIG
     factors = {"bus": config.bus_time_factor, "metro": config.metro_time_factor}
     per_boarding = config.transit_fare_basis == "boarding"
     for line, mode, frequency, stops, times in TRANSIT_LINES:
+        if mode == "bus" and config.bus_frequency_per_hour is not None:
+            frequency = config.bus_frequency_per_hour
         wait = 30.0 / frequency
         for direction, (path, running) in enumerate(
             ((stops, times), (stops[::-1], times[::-1]))
