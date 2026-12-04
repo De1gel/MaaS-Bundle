@@ -76,7 +76,9 @@ def test_boarding_basis_charges_one_unit_per_ride() -> None:
     assert graph[stop][6][0]["mode_index"] is None
     priced = [edge["mode_index"] for *_, edge in graph.edges(data=True)]
     # One boarding arc per stop and direction: 30 bus stops and 30 metro stops.
-    assert priced.count(0) == 2 * 30 and priced.count(1) == 2 * 30 and priced.count(2) == 76
+    # Car units: 76 road links plus one pickup arc at each of the 24 nodes (base fare).
+    assert priced.count(0) == 2 * 30 and priced.count(1) == 2 * 30 and priced.count(2) == 76 + 24
+    assert graph[6][("car", 6)][0]["mode_index"] == 2
     assert transit.transit_geometry_signature(config) != transit.transit_geometry_signature(CONFIG)
     # A ride over several segments of one line uses one unit: bus line 9 from 10 to 17.
     weighted = transit.weighted_transit_graph(0, config)
@@ -87,3 +89,15 @@ def test_boarding_basis_charges_one_unit_per_ride() -> None:
     with pytest.raises(ValueError):
         transit.TransitSiouxFallsConfig(transit_fare_basis="distance")
 
+
+
+def test_bike_is_a_fourth_bundle_mode() -> None:
+    config = transit.BOARDING_TRANSIT_CONFIG
+    assert config.mode_names == ("bus", "metro", "car", "bike")
+    edge = transit.build_transit_graph(config)[("bike", 1)][("bike", 2)][0]
+    assert edge["mode_index"] == 3 and edge["fare"] == 0.0
+    assert CONFIG.mode_names == ("bus", "metro", "car")
+    assert transit.build_transit_graph(CONFIG)[("bike", 1)][("bike", 2)][0]["mode_index"] is None
+    assert transit.initial_transit_menu(config).allowances.shape == (3, 4)
+    with pytest.raises(ValueError):
+        transit.TransitSiouxFallsConfig(bike_in_bundle=True)

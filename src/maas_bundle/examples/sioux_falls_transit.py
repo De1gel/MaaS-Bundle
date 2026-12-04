@@ -82,8 +82,13 @@ class TransitSiouxFallsConfig:
     bike_time_factor: float = 2.5
     walk_time_factor: float = 5.0
     car_pickup_minutes: float = 3.0
+    # If true, the pickup consumes one car unit: a base fare equal to the link fare.
+    car_pickup_uses_unit: bool = False
     bike_access_minutes: float = 2.0
     bike_fare_usd_per_link: float = 0.15
+    # If true, bike is a fourth bundle mode: one unit pays one road link, and its PAYG
+    # fare is the last entry of ``payg_usd_per_unit`` instead of ``bike_fare_usd_per_link``.
+    bike_in_bundle: bool = False
     payg_usd_per_unit: tuple[float, ...] = (0.30, 0.50, 0.70)
     provision_usd_per_unit: tuple[float, ...] = (0.05, 0.08, 0.45)
     low_frequency_trips_per_month: tuple[float, float] = (8.0, 20.0)
@@ -101,19 +106,37 @@ class TransitSiouxFallsConfig:
     def __post_init__(self) -> None:
         if self.transit_fare_basis not in ("segment", "boarding"):
             raise ValueError("transit_fare_basis must be 'segment' or 'boarding'")
+        count = len(self.mode_names)
+        rows = (
+            self.payg_usd_per_unit,
+            self.provision_usd_per_unit,
+            *self.preference_usd_per_unit,
+            *self.initial_allowances_units_per_month,
+        )
+        if any(len(row) != count for row in rows):
+            raise ValueError(f"mode vectors must have {count} entries")
+
+    @property
+    def mode_names(self) -> tuple[str, ...]:
+        return TRANSIT_MODE_NAMES + (("bike",) if self.bike_in_bundle else ())
 
     def metadata(self) -> dict[str, object]:
         return {
             "parameters": asdict(self),
-            "mode_order": list(TRANSIT_MODE_NAMES),
+            "mode_order": list(self.mode_names),
             "transit_lines": [list(map(list, (line[3], line[4]))) for line in TRANSIT_LINES],
             "mode_availability": (
                 "bus and metro on ten two-way lines; car, bike and walk on every road link; "
-                "bike and walk are outside the bundles"
+                + (
+                    "walk is free and outside the bundles"
+                    if self.bike_in_bundle
+                    else "bike and walk are outside the bundles"
+                )
             ),
             "waiting": "half the headway at every boarding",
             "allowance_unit": (
-                "one boarding (bus, metro) or one road link (car)"
+                "one boarding (bus, metro); one pickup or one road link (car)"
+                + ("; one road link (bike)" if self.bike_in_bundle else "")
                 if self.transit_fare_basis == "boarding"
                 else "one line segment (bus, metro) or one road link (car)"
             ),
@@ -124,20 +147,27 @@ class TransitSiouxFallsConfig:
 DEFAULT_TRANSIT_CONFIG = TransitSiouxFallsConfig()
 
 # Bus and metro charged per boarding, with amounts at the level of a mid-size US city:
-# 2.00 and 2.75 USD per ride, 2.50 USD per road link by car (ride-hailing) and 0.50 USD
-# per road link by shared bike. The platform pays operators 40% of the fare for bus
-# and metro and 70% for car.
+# 2.00 and 2.75 USD per ride. Car is ride-hailing: 3.00 USD at pickup (base fare) plus
+# 3.00 USD per road link, each one allowance unit. Shared bike is a fourth bundle mode
+# at 0.50 USD per road link. The platform pays operators 40% of the fare for bus, metro
+# and bike and 70% for car.
 BOARDING_TRANSIT_CONFIG = TransitSiouxFallsConfig(
-    version="sioux-falls-transit-lines-boarding-v2",
+    version="sioux-falls-transit-lines-boarding-v5",
     transit_fare_basis="boarding",
-    preference_usd_per_unit=((0.10, 0.15, 0.30), (0.30, 0.25, 0.15)),
-    bike_fare_usd_per_link=0.50,
-    payg_usd_per_unit=(2.00, 2.75, 2.50),
-    provision_usd_per_unit=(0.80, 1.10, 1.75),
+    car_pickup_uses_unit=True,
+    bike_in_bundle=True,
+    preference_usd_per_unit=((0.10, 0.15, 0.30, 0.05), (0.30, 0.25, 0.15, 0.20)),
+    payg_usd_per_unit=(2.00, 2.75, 3.00, 0.50),
+    provision_usd_per_unit=(0.80, 1.10, 2.10, 0.20),
     initial_prices_usd_per_month=(0.0, 15.0, 40.0),
+    initial_allowances_units_per_month=(
+        (0.0, 0.0, 0.0, 0.0),
+        (15.0, 5.0, 0.0, 10.0),
+        (25.0, 15.0, 10.0, 20.0),
+    ),
     sampled_price_bounds_usd_per_month=(5.0, 80.0),
 )
-BOARDING_TRANSIT_VERTEX_CACHE = "results/sioux_falls_transit_boarding/dual_vertices_v2.npz"
+BOARDING_TRANSIT_VERTEX_CACHE = "results/sioux_falls_transit_boarding/dual_vertices_v5.npz"
 
 
 def build_transit_graph(config: TransitSiouxFallsConfig = DEFAULT_TRANSIT_CONFIG) -> nx.MultiDiGraph:
@@ -162,10 +192,11 @@ def build_transit_graph(config: TransitSiouxFallsConfig = DEFAULT_TRANSIT_CONFIG
             ("bike", tail),
             ("bike", head),
             config.bike_time_factor * minutes,
-            fare=config.bike_fare_usd_per_link,
+            3 if config.bike_in_bundle else None,
+            0.0 if config.bike_in_bundle else config.bike_fare_usd_per_link,
         )
     for node in range(1, NODE_COUNT + 1):
-        add(node, ("car", node), config.car_pickup_minutes)
+        add(node, ("car", node), config.car_pickup_minutes, 2 if config.car_pickup_uses_unit else None)
         add(("car", node), node, 0.0)
         add(node, ("bike", node), config.bike_access_minutes)
         add(("bike", node), node, 0.0)
@@ -245,7 +276,7 @@ def preprocess_transit_oracles(
     started = perf_counter()
     signature = transit_geometry_signature(config)
     path = Path(output_path)
-    mode_count = len(TRANSIT_MODE_NAMES)
+    mode_count = len(config.mode_names)
     oracles = (
         load_vertex_cache(path, signature=signature, mode_count=mode_count)
         if path.exists()
@@ -288,7 +319,7 @@ def build_transit_problem(
     cached = load_vertex_cache(
         oracle_cache_path,
         signature=transit_geometry_signature(config),
-        mode_count=len(TRANSIT_MODE_NAMES),
+        mode_count=len(config.mode_names),
     )
     pairs = transit_od_pairs()
     total = sum(flow for flow, _, _ in pairs)
@@ -323,7 +354,7 @@ def draw_transit_menu(
 ) -> BundleMenu:
     """Draw one PAYG/basic/premium menu without screening."""
 
-    count = len(TRANSIT_MODE_NAMES)
+    count = len(config.mode_names)
     prices = np.concatenate(
         ([0.0], np.sort(random.uniform(*config.sampled_price_bounds_usd_per_month, size=2)))
     )
