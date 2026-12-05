@@ -26,6 +26,9 @@ class CCPResult:
     lp_solves: int
 
 
+# Consecutive steps without a profit gain after which the procedure stops.
+PLATEAU_ITERATIONS = 10
+
 def solve_feasible_ccp(
     regional: RestrictedRegionalProblem,
     initial: BundleMenu,
@@ -126,6 +129,7 @@ def solve_feasible_ccp(
         cost += 0.5 * np.sum(displacement * correction)
         return cost, anchor_cost_gradient + np.r_[np.zeros(designed), correction.ravel()]
 
+    stalled, plateau = 0, None
     for outer in range(outer_iterations):
         anchor_profit = regional.profit(x)
         anchor_profit_gradient = regional.profit_gradient(x)
@@ -247,14 +251,24 @@ def solve_feasible_ccp(
                 "elapsed_seconds": perf_counter() - started,
             }
         )
+        entry = menu
         menu, x = candidate, query
         if on_step is not None:
             on_step(menu, history[-1])
         # Both tests are relative: to the profit level and to the largest menu entry.
-        if profit - previous <= improvement_tolerance * max(1.0, abs(profit)) and history[-1][
-            "step_inf_norm"
-        ] <= step_tolerance * max(1.0, float(np.max(np.abs(query)))):
-            return CCPResult(menu, "small_improvement", history, lp_solves)
+        if profit - previous <= improvement_tolerance * max(1.0, abs(profit)):
+            if history[-1]["step_inf_norm"] <= step_tolerance * max(
+                1.0, float(np.max(np.abs(query)))
+            ):
+                return CCPResult(menu, "small_improvement", history, lp_solves)
+            # The profit is flat but the menu still moves, e.g. along the price of a
+            # bundle without subscribers. Such a direction can be followed forever,
+            # so stop after a few such steps and return the menu where they began.
+            stalled, plateau = stalled + 1, entry if plateau is None else plateau
+            if stalled >= PLATEAU_ITERATIONS:
+                return CCPResult(plateau, "small_improvement", history, lp_solves)
+        else:
+            stalled, plateau = 0, None
     return CCPResult(menu, "outer_iteration_limit", history, lp_solves)
 
 
