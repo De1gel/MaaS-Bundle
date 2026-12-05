@@ -91,6 +91,9 @@ class TransitSiouxFallsConfig:
     # If true, bike is a fourth bundle mode: one unit pays one road link, and its PAYG
     # fare is the last entry of ``payg_usd_per_unit`` instead of ``bike_fare_usd_per_link``.
     bike_in_bundle: bool = False
+    # If true, prices and allowances get upper bounds that no subscribed bundle can
+    # reach (see ``transit_menu_bounds``), which makes the menu domain compact.
+    bounded_menu_domain: bool = False
     payg_usd_per_unit: tuple[float, ...] = (0.30, 0.50, 0.70)
     provision_usd_per_unit: tuple[float, ...] = (0.05, 0.08, 0.45)
     low_frequency_trips_per_month: tuple[float, float] = (8.0, 20.0)
@@ -156,7 +159,8 @@ DEFAULT_TRANSIT_CONFIG = TransitSiouxFallsConfig()
 # frequent than its metro lines at 5 to 6 minutes). The fixed initial menu is priced at
 # about 70% of the PAYG value of its allowances.
 BOARDING_TRANSIT_CONFIG = TransitSiouxFallsConfig(
-    version="sioux-falls-transit-lines-boarding-v6",
+    version="sioux-falls-transit-lines-boarding-v7",
+    bounded_menu_domain=True,
     bus_frequency_per_hour=6.0,
     transit_fare_basis="boarding",
     car_pickup_uses_unit=True,
@@ -316,6 +320,27 @@ def preprocess_transit_oracles(
     }
 
 
+def transit_menu_bounds(oracles, config: TransitSiouxFallsConfig) -> tuple[float, float]:
+    """Price and allowance caps that do not exclude any menu worth offering.
+
+    A traveler subscribes only if the price is at most the PAYG travel cost, so the
+    price cap is the largest PAYG cost over all classes at the highest trip frequency.
+    The allowance cap is the highest trip frequency times a bound on the units one trip
+    can use: the most road links on a fastest road path, plus the car pickup.
+    """
+
+    highest = max(config.low_frequency_trips_per_month[-1], config.high_frequency_trips_per_month[-1])
+    zero = np.zeros(len(config.mode_names))
+    price_cap = max(float(oracle.value(highest, zero)) for oracle in oracles)
+    roads = build_sioux_falls_graph()
+    hops = max(
+        len(path) - 1
+        for _, paths in nx.all_pairs_dijkstra_path(roads, weight="free_flow_time")
+        for path in paths.values()
+    )
+    return float(np.ceil(price_cap)), float(highest * (hops + 1))
+
+
 def build_transit_problem(
     *,
     oracle_cache_path: str | Path = DEFAULT_TRANSIT_VERTEX_CACHE,
@@ -341,11 +366,18 @@ def build_transit_problem(
                 if segment == 0
                 else TriangularDemandDistribution(*config.high_frequency_trips_per_month)
             )
+    price_cap, allowance_cap = (
+        transit_menu_bounds(cached.values(), config)
+        if config.bounded_menu_domain
+        else (np.inf, np.inf)
+    )
     return BundleDesignProblem(
         traveler_weights=np.asarray(weights),
         unit_allowance_cost=np.asarray(config.provision_usd_per_unit),
         route_oracles=tuple(oracles),
         demand_distributions=tuple(distributions),
+        price_upper_bounds=price_cap,
+        allowance_upper_bounds=allowance_cap,
     )
 
 
