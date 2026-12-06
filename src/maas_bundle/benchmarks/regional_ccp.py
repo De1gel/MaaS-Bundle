@@ -234,7 +234,12 @@ def solve_feasible_ccp(
                 )
                 rhs.append(selected @ query - residual[violated] + slack[violated])
         else:
-            return CCPResult(menu, "cut_iteration_limit", history, lp_solves)
+            # A row that enters above cut_tolerance through an optimistic tie may
+            # be impossible to tighten. The anchor is then kept: it is feasible to
+            # entry_tolerance and no worse than the entry menu.
+            tie_limited = bool(np.any(row_tolerance > cut_tolerance))
+            status = "tie_limited" if tie_limited else "cut_iteration_limit"
+            return CCPResult(menu, status, history, lp_solves)
 
         profit, previous = regional.profit(query), regional.profit(x)
         violation = regional.maximum_constraint_violation(query)
@@ -334,7 +339,7 @@ class CcpRegionalSolver:
             check_stationarity=self.check_kkt,
         )
         feasible = certificate.primal_violation <= self.feasibility_tolerance
-        converged = result.status == "small_improvement" and (
+        converged = result.status in ("small_improvement", "tie_limited") and (
             certificate.satisfies_kkt if self.check_kkt else True
         )
         if not feasible:
