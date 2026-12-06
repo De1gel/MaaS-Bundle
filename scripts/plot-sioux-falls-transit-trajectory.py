@@ -1,6 +1,6 @@
 """Plot one saved regional search of the line-based instance; nothing is rerun.
 
-Usage: python scripts/plot-sioux-falls-transit-trajectory.py RESULT.json OUT.pdf
+Usage: python scripts/plot-sioux-falls-transit-trajectory.py START.json OUT.pdf
 """
 
 import json
@@ -14,18 +14,15 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 run = json.loads(Path(sys.argv[1]).read_text())
-history, attempts = run["candidate_region_history"], run["nlp_attempts"]
-assert run["valid"] and run["diagnostics"]["full_separation"]
-initial, final, offset = [], [], 0
-for row in history:
-    rounds = row["generation_iterations"]
-    counts = [attempt["critical_constraints"] for attempt in attempts[offset : offset + rounds]]
-    initial.append(counts[0])
-    final.append(counts[-1])
-    offset += rounds
-assert offset == len(attempts)
-profits = [run["initial_profit"]] + [row["true_profit"] for row in history]
-assert np.all(np.diff(profits) >= -1e-7)
+# A start file of run-transit-revival.py; the first search is plotted.
+assert run["status"] == "terminated" and not run["revivals"]
+search = run["searches"][0]
+assert search["valid"]
+history = search["region_profits"]
+initial = [counts[0] for counts in search["constraints"]]
+final = [counts[-1] for counts in search["constraints"]]
+profits = [run["initial_profit"]] + list(history)
+assert len(initial) == len(history) and np.all(np.diff(profits) >= -1e-7)
 
 plt.rcParams.update({
     "font.family": "serif", "font.serif": ["Times New Roman", "Times", "STIXGeneral"],
