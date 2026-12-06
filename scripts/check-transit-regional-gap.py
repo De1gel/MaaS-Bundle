@@ -23,6 +23,7 @@ import numpy as np
 
 from maas_bundle.benchmarks.regional_ccp import CcpRegionalSolver
 from maas_bundle.design.primal import solve_primal
+from maas_bundle.design.revival import effective_counts, revival_candidates
 from maas_bundle.examples.sioux_falls_transit import (
     BOARDING_TRANSIT_CONFIG,
     build_transit_problem,
@@ -109,28 +110,53 @@ def main():
 
     setup(args.oracle_cache)
     menu = start_menu(PROBLEM, args.start, args.seed)
-    search = solve_primal(
-        PROBLEM, menu, CcpRegionalSolver(outer_iterations=400), include_critical_ties=False
-    )
+    solver = CcpRegionalSolver(outer_iterations=400)
+
+    def run(entry):
+        return solve_primal(PROBLEM, entry, solver, include_critical_ties=False)
+
+    def counts(candidate):
+        response = PROBLEM.evaluate_assignment(candidate)
+        found = np.bincount(response.bundle_indices, minlength=candidate.bundle_count)
+        return float(response.total_profit), effective_counts(candidate, found)
+
+    # Same loop as run-transit-revival.py: a bundle without subscribers is replaced
+    # and the new search is kept only if it ends with a higher profit.
+    search = run(menu)
+    searches = [search]
+    for _ in range(3):
+        profit, found = counts(search.candidate.menu)
+        if found[1:].min() > 0:
+            break
+        accepted = False
+        for _, candidate in revival_candidates(PROBLEM, search.candidate.menu)[:3]:
+            revived = run(candidate)
+            if revived.valid and counts(revived.candidate.menu)[0] > profit + 1e-9:
+                search, accepted = revived, True
+                searches.append(revived)
+                break
+        if not accepted:
+            break
     jobs = []
-    for iteration in search.candidate.iterations:
-        fixed = iteration.fixed_assignment_result
-        solved = fixed.iterations[-1].solve_result
-        choices = [
-            (int(k.traveler), int(k.assigned_bundle), int(k.alternative_bundle))
-            for k in fixed.active_constraints
-        ]
-        jobs.append(
-            (
-                iteration.number,
-                fixed.assigned_bundles.tolist(),
-                choices,
-                solved.menu.prices.tolist(),
-                solved.menu.allowances.tolist(),
-                args.seconds,
-                args.gap,
+    for part, one in enumerate(searches, start=1):
+        for iteration in one.candidate.iterations:
+            fixed = iteration.fixed_assignment_result
+            solved = fixed.iterations[-1].solve_result
+            choices = [
+                (int(k.traveler), int(k.assigned_bundle), int(k.alternative_bundle))
+                for k in fixed.active_constraints
+            ]
+            jobs.append(
+                (
+                    len(jobs) + 1,
+                    fixed.assigned_bundles.tolist(),
+                    choices,
+                    solved.menu.prices.tolist(),
+                    solved.menu.allowances.tolist(),
+                    args.seconds,
+                    args.gap,
+                )
             )
-        )
     if args.regions:
         jobs = [job for job in jobs if job[0] in args.regions]
     with ProcessPoolExecutor(args.workers, initializer=setup, initargs=(args.oracle_cache,)) as pool:
@@ -141,6 +167,7 @@ def main():
         "final_profit": float(PROBLEM.evaluate_assignment(search.candidate.menu).total_profit),
         "seconds_per_region": args.seconds,
         "target_absolute_gap": args.gap,
+        "regions_per_search": [len(one.candidate.iterations) for one in searches],
         "regions": rows,
     }
     args.output.write_text(json.dumps(report, indent=1) + "\n")
