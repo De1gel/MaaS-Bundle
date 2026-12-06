@@ -101,3 +101,19 @@ def test_bike_is_a_fourth_bundle_mode() -> None:
     assert transit.initial_transit_menu(config).allowances.shape == (3, 4)
     with pytest.raises(ValueError):
         transit.TransitSiouxFallsConfig(bike_in_bundle=True)
+
+
+def test_capped_provision_cost_is_concave_and_bounded() -> None:
+    config = transit.BOARDING_TRANSIT_CONFIG
+    cost = transit.transit_provision_cost(config)
+    assert np.allclose(cost.values(np.zeros((1, 4))), 0.0)
+    assert np.allclose(cost.gradients(np.zeros((1, 4))), config.provision_usd_per_unit)
+    far = cost.values(np.array([[1e4, 1e4, 0.0, 1e4]]))
+    assert far[0] == pytest.approx(30.0 + 45.0 + 8.0)
+    # Ride-hailing stays linear; the other modes have decreasing marginal cost.
+    a, b = np.array([[10.0, 10.0, 10.0, 10.0]]), np.array([[20.0, 20.0, 20.0, 20.0]])
+    assert cost.gradients(b)[0, 2] == cost.gradients(a)[0, 2] == 2.25
+    assert np.all(cost.gradients(b)[0, [0, 1, 3]] < cost.gradients(a)[0, [0, 1, 3]])
+    step = 1e-6
+    numeric = (cost.values(a + [[step, 0, 0, 0]]) - cost.values(a)) / step
+    assert numeric[0] == pytest.approx(cost.gradients(a)[0, 0], rel=1e-4)

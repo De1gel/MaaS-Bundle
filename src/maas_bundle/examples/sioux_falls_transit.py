@@ -24,6 +24,7 @@ from time import perf_counter
 import networkx as nx
 import numpy as np
 
+from maas_bundle.design.cost import CallableProvisionCost
 from maas_bundle.design.menu import BundleMenu
 from maas_bundle.design.problem import BundleDesignProblem
 from maas_bundle.examples.sioux_falls import (
@@ -96,6 +97,10 @@ class TransitSiouxFallsConfig:
     bounded_menu_domain: bool = False
     payg_usd_per_unit: tuple[float, ...] = (0.30, 0.50, 0.70)
     provision_usd_per_unit: tuple[float, ...] = (0.05, 0.08, 0.45)
+    # Monthly cost ceilings per mode, or ``None`` for a linear cost. With a ceiling c
+    # and unit cost k the cost is c * (1 - exp(-k * allowance / c)): it starts with
+    # slope k and never exceeds c, like a wholesale pass. ``None`` entries stay linear.
+    provision_cap_usd_per_month: tuple[float | None, ...] | None = None
     low_frequency_trips_per_month: tuple[float, float] = (8.0, 20.0)
     high_frequency_trips_per_month: tuple[float, float, float] = (20.0, 32.0, 44.0)
     initial_prices_usd_per_month: tuple[float, float, float] = (0.0, 4.0, 10.0)
@@ -120,6 +125,11 @@ class TransitSiouxFallsConfig:
         )
         if any(len(row) != count for row in rows):
             raise ValueError(f"mode vectors must have {count} entries")
+        caps = self.provision_cap_usd_per_month
+        if caps is not None and (
+            len(caps) != count or any(cap is not None and cap <= 0 for cap in caps)
+        ):
+            raise ValueError(f"provision caps must be {count} positive values or None")
 
     @property
     def mode_names(self) -> tuple[str, ...]:
@@ -155,11 +165,13 @@ DEFAULT_TRANSIT_CONFIG = TransitSiouxFallsConfig()
 # 2.00 and 2.75 USD per ride. Car is ride-hailing: 3.00 USD at pickup (base fare) plus
 # 3.00 USD per road link, each one allowance unit. Shared bike is a fourth bundle mode
 # at 0.50 USD per road link. The platform pays operators 40% of the fare for bus, metro
-# and bike and 70% for car. Buses run every 10 minutes (the source has 3 minutes, more
+# and bike and 75% for car. The cost of bus, metro and bike allowances levels off at a
+# wholesale monthly pass of 30, 45 and 8 USD; ride-hailing is paid per unit without a
+# ceiling. Buses run every 10 minutes (the source has 3 minutes, more
 # frequent than its metro lines at 5 to 6 minutes). The fixed initial menu is priced at
 # about 70% of the PAYG value of its allowances.
 BOARDING_TRANSIT_CONFIG = TransitSiouxFallsConfig(
-    version="sioux-falls-transit-lines-boarding-v7",
+    version="sioux-falls-transit-lines-boarding-v8",
     bounded_menu_domain=True,
     bus_frequency_per_hour=6.0,
     transit_fare_basis="boarding",
@@ -167,7 +179,8 @@ BOARDING_TRANSIT_CONFIG = TransitSiouxFallsConfig(
     bike_in_bundle=True,
     preference_usd_per_unit=((0.10, 0.15, 0.30, 0.05), (0.30, 0.25, 0.15, 0.20)),
     payg_usd_per_unit=(2.00, 2.75, 3.00, 0.50),
-    provision_usd_per_unit=(0.80, 1.10, 2.10, 0.20),
+    provision_usd_per_unit=(0.80, 1.10, 2.25, 0.20),
+    provision_cap_usd_per_month=(30.0, 45.0, None, 8.0),
     initial_prices_usd_per_month=(0.0, 35.0, 90.0),
     initial_allowances_units_per_month=(
         (0.0, 0.0, 0.0, 0.0),
@@ -320,6 +333,30 @@ def preprocess_transit_oracles(
     }
 
 
+def transit_provision_cost(config: TransitSiouxFallsConfig) -> CallableProvisionCost:
+    """Separable concave cost: saturating in the capped modes, linear in the others."""
+
+    unit = np.asarray(config.provision_usd_per_unit, dtype=float)
+    capped = np.array([cap is not None for cap in config.provision_cap_usd_per_month])
+    cap = np.array([cap or 1.0 for cap in config.provision_cap_usd_per_month])
+
+    def decay(allowances):
+        return np.exp(-unit[capped] * allowances[:, capped] / cap[capped])
+
+    def values(allowances):
+        linear = allowances[:, ~capped] @ unit[~capped]
+        return linear + ((1.0 - decay(allowances)) * cap[capped]).sum(axis=1)
+
+    def gradient(allowances):
+        result = np.broadcast_to(unit, allowances.shape).copy()
+        result[:, capped] = unit[capped] * decay(allowances)
+        return result
+
+    return CallableProvisionCost(
+        unit.size, values, gradient, curvature="concave", nondecreasing=True
+    )
+
+
 def transit_menu_bounds(oracles, config: TransitSiouxFallsConfig) -> tuple[float, float]:
     """Price and allowance caps that do not exclude any menu worth offering.
 
@@ -371,9 +408,14 @@ def build_transit_problem(
         if config.bounded_menu_domain
         else (np.inf, np.inf)
     )
+    cost = (
+        {"unit_allowance_cost": np.asarray(config.provision_usd_per_unit)}
+        if config.provision_cap_usd_per_month is None
+        else {"provision_cost": transit_provision_cost(config)}
+    )
     return BundleDesignProblem(
         traveler_weights=np.asarray(weights),
-        unit_allowance_cost=np.asarray(config.provision_usd_per_unit),
+        **cost,
         route_oracles=tuple(oracles),
         demand_distributions=tuple(distributions),
         price_upper_bounds=price_cap,
