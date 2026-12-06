@@ -225,6 +225,8 @@ docs/_build/
 # Temporary computational results
 results/tmp/
 results/cache/
+# Run outputs of the line-based Sioux Falls instance: kept locally only
+results/sioux_falls_transit_boarding/
 
 # Temporary experiment files
 experiments/tmp/
