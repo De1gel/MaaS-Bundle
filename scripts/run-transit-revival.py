@@ -192,10 +192,10 @@ def main():
     parser.add_argument("--revival-rounds", type=int, default=3)
     parser.add_argument("--revival-trials", type=int, default=3)
     parser.add_argument(
-        "--initial-ties", action=argparse.BooleanOptionalAction, default=True,
+        "--initial-ties", action=argparse.BooleanOptionalAction, default=False,
         help="start each restricted problem with all travelers tied at the smallest slack",
     )
-    parser.add_argument("--require-subscribers", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--require-subscribers", action=argparse.BooleanOptionalAction, default=False)
     args = parser.parse_args()
     Path(args.output_dir).mkdir(parents=True, exist_ok=True)
     (Path(args.output_dir) / "settings.json").write_text(
