@@ -27,7 +27,7 @@ class CCPResult:
 
 
 # Consecutive steps without a profit gain after which the procedure stops.
-PLATEAU_ITERATIONS = 10**9
+PLATEAU_ITERATIONS = 10
 
 def solve_feasible_ccp(
     regional: RestrictedRegionalProblem,
