@@ -213,11 +213,14 @@ def initialize_critical_constraints(
     *,
     initial_per_pair: int = 1,
     tie_tolerance: float = 1e-12,
+    include_ties: bool = True,
 ) -> CriticalConstraintSet:
     """Initialize each occupied ordered pair with its smallest-slack travelers.
 
-    At least ``initial_per_pair`` travelers are selected when available. All
-    additional travelers tied with the last selected slack are included too.
+    At least ``initial_per_pair`` travelers are selected when available. With
+    ``include_ties`` all additional travelers tied with the last selected slack are
+    included too; without it exactly ``initial_per_pair`` are taken, the lowest
+    traveler index first, and constraint generation adds the others when needed.
     """
 
     if not isinstance(initial_per_pair, (int, np.integer)) or initial_per_pair <= 0:
@@ -237,7 +240,11 @@ def initialize_critical_constraints(
             order = np.argsort(pair_slacks, kind="stable")
             selected_count = min(initial_per_pair, travelers.size)
             cutoff = pair_slacks[order[selected_count - 1]] + tie_tolerance
-            selected = travelers[pair_slacks <= cutoff]
+            selected = (
+                travelers[pair_slacks <= cutoff]
+                if include_ties
+                else travelers[order[:selected_count]]
+            )
             pool.add_all(
                 tuple(
                     ChoiceConstraintIndex(

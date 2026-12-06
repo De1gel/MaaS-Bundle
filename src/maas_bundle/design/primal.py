@@ -332,6 +332,7 @@ def solve_fixed_assignment(
     *,
     initial_per_pair: int = 1,
     tie_tolerance: float = 1e-12,
+    include_ties: bool = True,
     violation_tolerance: float = DEFAULT_COST_TOLERANCE,
     max_iterations: int | None = None,
 ) -> FixedAssignmentResult:
@@ -358,6 +359,7 @@ def solve_fixed_assignment(
         assigned_bundles,
         initial_per_pair=initial_per_pair,
         tie_tolerance=tie_tolerance,
+        include_ties=include_ties,
     )
     initial_regional = RestrictedRegionalProblem(problem, critical)
     initial_separation = separate_choice_constraints(
@@ -594,6 +596,7 @@ def find_assignment_consistent_menu(
     stop_on_assignment_revisit: bool = False,
     initial_per_pair: int = 1,
     critical_tie_tolerance: float = 1e-12,
+    include_critical_ties: bool = True,
     violation_tolerance: float = DEFAULT_COST_TOLERANCE,
     max_generation_iterations: int | None = None,
     boundary_tolerance: float = 1e-7,
@@ -670,6 +673,7 @@ def find_assignment_consistent_menu(
             solver,
             initial_per_pair=initial_per_pair,
             tie_tolerance=critical_tie_tolerance,
+            include_ties=include_critical_ties,
             violation_tolerance=violation_tolerance,
             max_iterations=max_generation_iterations,
         )
@@ -799,6 +803,7 @@ def solve_primal(
     stop_on_assignment_revisit: bool = False,
     initial_per_pair: int = 1,
     critical_tie_tolerance: float = 1e-12,
+    include_critical_ties: bool = True,
     violation_tolerance: float = DEFAULT_COST_TOLERANCE,
     max_generation_iterations: int | None = None,
     boundary_tolerance: float = 1e-7,
@@ -841,6 +846,7 @@ def solve_primal(
         stop_on_assignment_revisit=stop_on_assignment_revisit,
         initial_per_pair=initial_per_pair,
         critical_tie_tolerance=critical_tie_tolerance,
+        include_critical_ties=include_critical_ties,
         violation_tolerance=violation_tolerance,
         max_generation_iterations=max_generation_iterations,
         boundary_tolerance=boundary_tolerance,

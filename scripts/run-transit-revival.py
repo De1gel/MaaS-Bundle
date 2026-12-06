@@ -62,7 +62,13 @@ def search(problem, menu, args, log):
     solver = CcpRegionalSolver(outer_iterations=args.ccp_outer_iterations)
     entry, entry_counts = counts_of(problem, menu)
     started = perf_counter()
-    diagnostics = solve_primal(problem, menu, solver, max_region_iterations=args.max_regions)
+    diagnostics = solve_primal(
+        problem,
+        menu,
+        solver,
+        max_region_iterations=args.max_regions,
+        include_critical_ties=args.initial_ties,
+    )
     candidate = diagnostics.candidate
     steps = candidate.iterations
     record = {
@@ -184,6 +190,10 @@ def main():
     parser.add_argument("--revive", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--revival-rounds", type=int, default=3)
     parser.add_argument("--revival-trials", type=int, default=3)
+    parser.add_argument(
+        "--initial-ties", action=argparse.BooleanOptionalAction, default=True,
+        help="start each restricted problem with all travelers tied at the smallest slack",
+    )
     parser.add_argument("--require-subscribers", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args()
     Path(args.output_dir).mkdir(parents=True, exist_ok=True)
