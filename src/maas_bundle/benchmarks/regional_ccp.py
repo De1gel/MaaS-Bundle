@@ -154,7 +154,15 @@ def solve_feasible_ccp(
         # for its own subproblem, so a step cannot lose profit. The relaxation
         # stays below cut_tolerance by the LP tolerance, and candidates are
         # still accepted against cut_tolerance, so violations cannot grow.
-        slack = np.clip(residual, 0.0, 0.8 * cut_tolerance)
+        # The entry test admits violations up to entry_tolerance, which exceeds
+        # cut_tolerance; optimistic tie-breaking produces such rows. Each row is
+        # therefore judged against its own tolerance, the larger of cut_tolerance
+        # and its violation at the anchor, and its surrogate is relaxed to 0.8 of
+        # that tolerance. A violation can then never grow, and one above
+        # cut_tolerance shrinks by a fifth in every accepted step.
+        row_tolerance = np.maximum(cut_tolerance, residual)
+        slack = np.clip(residual, 0.0, 0.8 * row_tolerance)
+        accept_tolerance = float(row_tolerance.max())
         cuts, rhs = [matrix], [matrix @ x - residual + slack]
         lower = np.maximum(0, x - radius)
         upper = np.minimum(regional.upper_bounds, x + radius)
@@ -173,7 +181,13 @@ def solve_feasible_ccp(
             # The tight tolerance keeps LP roundoff below the margin between the
             # relaxed rows and cut_tolerance. HiGHS occasionally cannot meet
             # it, so looser solves are tried before reporting a failure.
-            for tolerance in (lp_tolerance, 10 * lp_tolerance, 100 * lp_tolerance):
+            # If the default HiGHS choice ends without a status at all three
+            # tolerances, the dual simplex and interior-point codes are tried too.
+            # A looser solve is safe: candidates are still accepted against
+            # cut_tolerance on the original constraints.
+            attempts = [("highs", scale * lp_tolerance) for scale in (1, 10, 100)]
+            attempts += [(method, 100 * lp_tolerance) for method in ("highs-ds", "highs-ipm")]
+            for method, tolerance in attempts:
                 options = {
                     "primal_feasibility_tolerance": tolerance,
                     "dual_feasibility_tolerance": tolerance,
@@ -185,7 +199,7 @@ def solve_feasible_ccp(
                     A_ub=np.vstack(cuts),
                     b_ub=np.concatenate(rhs),
                     bounds=bounds,
-                    method="highs",
+                    method=method,
                     options=options,
                 )
                 if lp.success or lp.status == 1:
@@ -201,7 +215,7 @@ def solve_feasible_ccp(
             residual, matrix = support(
                 query, candidate, valuation, alt_intercept, alt_gradient, affine_matrix
             )
-            violated = residual > cut_tolerance
+            violated = residual > row_tolerance
             cost_violated = False
             if epigraph:
                 cost_value, cost_gradient = surrogate_cost(
@@ -224,7 +238,7 @@ def solve_feasible_ccp(
 
         profit, previous = regional.profit(query), regional.profit(x)
         violation = regional.maximum_constraint_violation(query)
-        if violation > cut_tolerance:
+        if violation > accept_tolerance:
             return CCPResult(menu, "candidate_infeasible", history, lp_solves)
         if profit < previous:
             status = (

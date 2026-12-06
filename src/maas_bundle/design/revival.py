@@ -23,6 +23,27 @@ def subscriber_counts(problem: BundleDesignProblem, menu: BundleMenu) -> NDArray
     return np.bincount(response.bundle_indices, minlength=menu.bundle_count)
 
 
+def effective_counts(
+    menu: BundleMenu, counts: NDArray[np.int64], *, tolerance: float = 1e-6
+) -> NDArray[np.int64]:
+    """Subscriber counts with the bundles that offer nothing of their own set to zero.
+
+    A bundle whose allowances are all zero, or equal to those of an earlier option,
+    is a copy of that option. Travelers assigned to it are there only through ties,
+    so for the search it is as inert as a bundle without subscribers.
+    """
+
+    counts = np.asarray(counts).copy()
+    for b in range(1, menu.bundle_count):
+        duplicate = any(
+            np.allclose(menu.allowances[b], menu.allowances[a], rtol=0.0, atol=tolerance)
+            for a in range(b)
+        )
+        if duplicate:
+            counts[b] = 0
+    return counts
+
+
 def _variants(allowance: NDArray[np.float64], scales) -> list[NDArray[np.float64]]:
     variants = [scale * allowance for scale in scales]
     positive = np.flatnonzero(allowance > 0)
@@ -66,13 +87,15 @@ def revival_candidates(
 ) -> list[tuple[float, BundleMenu]]:
     """Menus in which every bundle has subscribers, best immediate profit first.
 
-    Returns an empty list if no bundle is empty, if no bundle has subscribers, or if
+    Returns an empty list if no bundle is empty or a copy of another option, if no bundle has subscribers, or if
     no candidate gives every bundle a subscriber. Profits are the optimistic profits
     of the candidate menus; they may be below the profit of ``menu``.
     """
 
     response = problem.evaluate_assignment(menu)
-    counts = np.bincount(response.bundle_indices, minlength=menu.bundle_count)
+    counts = effective_counts(
+        menu, np.bincount(response.bundle_indices, minlength=menu.bundle_count)
+    )
     designed = range(1, menu.bundle_count)
     empty = [b for b in designed if counts[b] == 0]
     sources = [b for b in designed if counts[b] > 0]
@@ -96,7 +119,9 @@ def revival_candidates(
             order = np.r_[0, 1 + np.argsort(prices[1:], kind="stable")]
             candidate = BundleMenu(prices=prices[order], allowances=allowances[order])
             outcome = problem.evaluate_assignment(candidate)
-            new_counts = np.bincount(outcome.bundle_indices, minlength=menu.bundle_count)
+            new_counts = effective_counts(
+                candidate, np.bincount(outcome.bundle_indices, minlength=menu.bundle_count)
+            )
             if new_counts[1:].min() > 0 or (
                 len(empty) > 1 and np.count_nonzero(new_counts[1:]) > len(sources)
             ):

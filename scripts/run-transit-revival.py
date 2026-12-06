@@ -24,7 +24,7 @@ import numpy as np
 
 from maas_bundle.benchmarks.regional_ccp import CcpRegionalSolver
 from maas_bundle.design.primal import solve_primal
-from maas_bundle.design.revival import revival_candidates
+from maas_bundle.design.revival import effective_counts, revival_candidates
 from maas_bundle.examples.sioux_falls_transit import (
     BOARDING_TRANSIT_CONFIG,
     BOARDING_TRANSIT_VERTEX_CACHE,
@@ -132,7 +132,7 @@ def run_start(job):
         rounds = 0
         while best is not None and args.revive and rounds < args.revival_rounds:
             best_response, best_counts = counts_of(problem, best)
-            if best_counts[1:].min() > 0:
+            if effective_counts(best, best_counts)[1:].min() > 0:
                 break
             rounds += 1
             candidates = revival_candidates(problem, best)[: args.revival_trials]
@@ -163,6 +163,7 @@ def run_start(job):
         payload.update(
             final_profit=float(response.total_profit),
             final_counts=counts.tolist(),
+            final_effective_counts=effective_counts(best, counts).tolist(),
             final_prices=best.prices.tolist(),
             final_allowances=best.allowances.tolist(),
             final_margins=problem.bundle_margins(best).tolist(),
