@@ -232,14 +232,16 @@ def solve_feasible_ccp(
                 cuts.append(
                     np.column_stack((selected, np.zeros(len(selected)))) if epigraph else selected
                 )
-                rhs.append(selected @ query - residual[violated] + slack[violated])
+                # HiGHS measures feasibility on its scaled model, so its point may
+                # violate the cuts by more than the requested tolerance, and by
+                # more than the margin between slack and row_tolerance. The new
+                # cut is tightened by the violation actually observed, so that the
+                # next query cannot repeat this one.
+                lp_violation = float(np.max(np.vstack(cuts[:-1]) @ lp.x - np.concatenate(rhs)))
+                backoff = lp_violation if lp_violation > lp_tolerance else 0.0
+                rhs.append(selected @ query - residual[violated] + slack[violated] - backoff)
         else:
-            # A row that enters above cut_tolerance through an optimistic tie may
-            # be impossible to tighten. The anchor is then kept: it is feasible to
-            # entry_tolerance and no worse than the entry menu.
-            tie_limited = bool(np.any(row_tolerance > cut_tolerance))
-            status = "tie_limited" if tie_limited else "cut_iteration_limit"
-            return CCPResult(menu, status, history, lp_solves)
+            return CCPResult(menu, "cut_iteration_limit", history, lp_solves)
 
         profit, previous = regional.profit(query), regional.profit(x)
         violation = regional.maximum_constraint_violation(query)
@@ -339,7 +341,7 @@ class CcpRegionalSolver:
             check_stationarity=self.check_kkt,
         )
         feasible = certificate.primal_violation <= self.feasibility_tolerance
-        converged = result.status in ("small_improvement", "tie_limited") and (
+        converged = result.status == "small_improvement" and (
             certificate.satisfies_kkt if self.check_kkt else True
         )
         if not feasible:
