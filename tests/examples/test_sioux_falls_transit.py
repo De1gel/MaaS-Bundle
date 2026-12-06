@@ -78,6 +78,8 @@ def test_boarding_basis_charges_one_unit_per_ride() -> None:
     # One boarding arc per stop and direction: 30 bus stops and 30 metro stops.
     # Car units: 76 road links plus one pickup arc at each of the 24 nodes (base fare).
     assert priced.count(0) == 2 * 30 and priced.count(1) == 2 * 30 and priced.count(2) == 76 + 24
+    # Bike units: 76 road links plus one unlock arc at each node.
+    assert priced.count(3) == 76 + 24
     assert graph[6][("car", 6)][0]["mode_index"] == 2
     assert transit.transit_geometry_signature(config) != transit.transit_geometry_signature(CONFIG)
     # A ride over several segments of one line uses one unit: bus line 9 from 10 to 17.
@@ -109,10 +111,10 @@ def test_capped_provision_cost_is_concave_and_bounded() -> None:
     assert np.allclose(cost.values(np.zeros((1, 4))), 0.0)
     assert np.allclose(cost.gradients(np.zeros((1, 4))), config.provision_usd_per_unit)
     far = cost.values(np.array([[1e4, 1e4, 0.0, 1e4]]))
-    assert far[0] == pytest.approx(30.0 + 45.0 + 8.0)
+    assert far[0] == pytest.approx(30.0 + 45.0 + 15.0)
     # Ride-hailing stays linear; the other modes have decreasing marginal cost.
     a, b = np.array([[10.0, 10.0, 10.0, 10.0]]), np.array([[20.0, 20.0, 20.0, 20.0]])
-    assert cost.gradients(b)[0, 2] == cost.gradients(a)[0, 2] == 2.25
+    assert cost.gradients(b)[0, 2] == cost.gradients(a)[0, 2] == 1.70
     assert np.all(cost.gradients(b)[0, [0, 1, 3]] < cost.gradients(a)[0, [0, 1, 3]])
     step = 1e-6
     numeric = (cost.values(a + [[step, 0, 0, 0]]) - cost.values(a)) / step

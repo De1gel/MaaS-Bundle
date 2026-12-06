@@ -92,6 +92,8 @@ class TransitSiouxFallsConfig:
     # If true, bike is a fourth bundle mode: one unit pays one road link, and its PAYG
     # fare is the last entry of ``payg_usd_per_unit`` instead of ``bike_fare_usd_per_link``.
     bike_in_bundle: bool = False
+    # If true (and bike is a bundle mode), unlocking a bike consumes one bike unit.
+    bike_unlock_uses_unit: bool = False
     # If true, prices and allowances get upper bounds that no subscribed bundle can
     # reach (see ``transit_menu_bounds``), which makes the menu domain compact.
     bounded_menu_domain: bool = False
@@ -162,26 +164,32 @@ class TransitSiouxFallsConfig:
 DEFAULT_TRANSIT_CONFIG = TransitSiouxFallsConfig()
 
 # Bus and metro charged per boarding, with amounts at the level of a mid-size US city:
-# 2.00 and 2.75 USD per ride. Car is ride-hailing: 3.00 USD at pickup (base fare) plus
-# 3.00 USD per road link, each one allowance unit. Shared bike is a fourth bundle mode
-# at 0.50 USD per road link. The platform pays operators 40% of the fare for bus, metro
-# and bike and 75% for car. The cost of bus, metro and bike allowances levels off at a
-# wholesale monthly pass of 30, 45 and 8 USD; ride-hailing is paid per unit without a
-# ceiling. Buses run every 10 minutes (the source has 3 minutes, more
-# frequent than its metro lines at 5 to 6 minutes). The fixed initial menu is priced at
-# about 70% of the PAYG value of its allowances.
+# 2.00 and 2.75 USD per ride. Ride-hailing and shared bike have a base fare and a charge
+# per road link, each one allowance unit: 2.25 USD for car and 1.00 USD for bike. The
+# platform pays operators 40% of the fare for bus, metro and bike and 75% for car. The
+# cost of bus, metro and bike allowances levels off at a wholesale monthly pass of 30,
+# 45 and 15 USD; ride-hailing is paid per unit without a ceiling. Buses run every 10
+# minutes (the source has 3 minutes, more frequent than its metro lines at 5 to 6
+# minutes). Walking and cycling take 10 and 3 times the road free-flow time, and the
+# two segments value time at 9 and 27 USD per hour. With these values about half of the
+# PAYG demand uses bus, a third metro, a fifth bike and, in the high segment, a tenth
+# ride-hailing. The fixed initial menu is priced at about 70% of its PAYG value.
 BOARDING_TRANSIT_CONFIG = TransitSiouxFallsConfig(
-    version="sioux-falls-transit-lines-boarding-v8",
-    bounded_menu_domain=True,
-    bus_frequency_per_hour=6.0,
+    version="sioux-falls-transit-lines-boarding-v9",
     transit_fare_basis="boarding",
+    value_of_time_usd_per_minute=(0.15, 0.45),
+    walk_time_factor=10.0,
+    bike_time_factor=3.0,
     car_pickup_uses_unit=True,
     bike_in_bundle=True,
+    bike_unlock_uses_unit=True,
+    bounded_menu_domain=True,
+    bus_frequency_per_hour=6.0,
     preference_usd_per_unit=((0.10, 0.15, 0.30, 0.05), (0.30, 0.25, 0.15, 0.20)),
-    payg_usd_per_unit=(2.00, 2.75, 3.00, 0.50),
-    provision_usd_per_unit=(0.80, 1.10, 2.25, 0.20),
-    provision_cap_usd_per_month=(30.0, 45.0, None, 8.0),
-    initial_prices_usd_per_month=(0.0, 35.0, 90.0),
+    payg_usd_per_unit=(2.00, 2.75, 2.25, 1.00),
+    provision_usd_per_unit=(0.80, 1.10, 1.70, 0.40),
+    provision_cap_usd_per_month=(30.0, 45.0, None, 15.0),
+    initial_prices_usd_per_month=(0.0, 45.0, 110.0),
     initial_allowances_units_per_month=(
         (0.0, 0.0, 0.0, 0.0),
         (15.0, 5.0, 0.0, 10.0),
@@ -189,7 +197,7 @@ BOARDING_TRANSIT_CONFIG = TransitSiouxFallsConfig(
     ),
     sampled_price_bounds_usd_per_month=(10.0, 150.0),
 )
-BOARDING_TRANSIT_VERTEX_CACHE = "results/sioux_falls_transit_boarding/dual_vertices_v6.npz"
+BOARDING_TRANSIT_VERTEX_CACHE = "results/sioux_falls_transit_boarding/dual_vertices_v9.npz"
 
 
 def build_transit_graph(config: TransitSiouxFallsConfig = DEFAULT_TRANSIT_CONFIG) -> nx.MultiDiGraph:
@@ -220,7 +228,12 @@ def build_transit_graph(config: TransitSiouxFallsConfig = DEFAULT_TRANSIT_CONFIG
     for node in range(1, NODE_COUNT + 1):
         add(node, ("car", node), config.car_pickup_minutes, 2 if config.car_pickup_uses_unit else None)
         add(("car", node), node, 0.0)
-        add(node, ("bike", node), config.bike_access_minutes)
+        add(
+            node,
+            ("bike", node),
+            config.bike_access_minutes,
+            3 if config.bike_in_bundle and config.bike_unlock_uses_unit else None,
+        )
         add(("bike", node), node, 0.0)
     factors = {"bus": config.bus_time_factor, "metro": config.metro_time_factor}
     per_boarding = config.transit_fare_basis == "boarding"
