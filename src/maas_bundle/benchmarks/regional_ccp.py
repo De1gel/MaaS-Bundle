@@ -174,6 +174,7 @@ def solve_feasible_ccp(
             rhs.append(np.array([anchor_cost_gradient @ x - anchor_cost]))
 
         previous_lp_solves = lp_solves
+        last_query = None
         for _ in range(cut_iterations):
             remaining = deadline - perf_counter()
             if remaining <= 0:
@@ -234,11 +235,15 @@ def solve_feasible_ccp(
                 )
                 # HiGHS measures feasibility on its scaled model, so its point may
                 # violate the cuts by more than the requested tolerance, and by
-                # more than the margin between slack and row_tolerance. The new
-                # cut is tightened by the violation actually observed, so that the
-                # next query cannot repeat this one.
-                lp_violation = float(np.max(np.vstack(cuts[:-1]) @ lp.x - np.concatenate(rhs)))
-                backoff = lp_violation if lp_violation > lp_tolerance else 0.0
+                # more than the margin between slack and row_tolerance. The LP
+                # then returns the same point again. In that case the new cut is
+                # tightened by the violation actually observed.
+                backoff = 0.0
+                if last_query is not None and np.array_equal(query, last_query):
+                    backoff = max(
+                        0.0, float(np.max(np.vstack(cuts[:-1]) @ lp.x - np.concatenate(rhs)))
+                    )
+                last_query = query
                 rhs.append(selected @ query - residual[violated] + slack[violated] - backoff)
         else:
             return CCPResult(menu, "cut_iteration_limit", history, lp_solves)
