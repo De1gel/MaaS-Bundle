@@ -34,6 +34,7 @@ from maas_bundle.examples.sioux_falls import (
 )
 from maas_bundle.examples.sioux_falls_config import TNTP_TIME_TO_MINUTES
 from maas_bundle.oracle.demand_distribution import (
+    DiscreteDemandDistribution,
     TriangularDemandDistribution,
     UniformDemandDistribution,
 )
@@ -105,6 +106,9 @@ class TransitSiouxFallsConfig:
     provision_cap_usd_per_month: tuple[float | None, ...] | None = None
     low_frequency_trips_per_month: tuple[float, float] = (8.0, 20.0)
     high_frequency_trips_per_month: tuple[float, float, float] = (20.0, 32.0, 44.0)
+    # Scales both trip-frequency distributions about their means: 1 keeps them, 0
+    # replaces each by a point mass at its mean (travelers who know their frequency).
+    frequency_spread: float = 1.0
     initial_prices_usd_per_month: tuple[float, float, float] = (0.0, 4.0, 10.0)
     initial_allowances_units_per_month: tuple[tuple[float, ...], ...] = (
         (0.0, 0.0, 0.0),
@@ -118,6 +122,10 @@ class TransitSiouxFallsConfig:
     def __post_init__(self) -> None:
         if self.transit_fare_basis not in ("segment", "boarding"):
             raise ValueError("transit_fare_basis must be 'segment' or 'boarding'")
+        if self.frequency_spread < 0 or min(
+            _spread(self.low_frequency_trips_per_month, self.frequency_spread)
+        ) < 0:
+            raise ValueError("frequency_spread must keep trip frequencies nonnegative")
         count = len(self.mode_names)
         rows = (
             self.payg_usd_per_unit,
@@ -159,6 +167,23 @@ class TransitSiouxFallsConfig:
             ),
             "synthetic_parameters": "fares, costs, values of time, trip frequencies",
         }
+
+
+def _spread(points, spread: float) -> tuple[float, ...]:
+    """Scale the points of a symmetric distribution about their midpoint."""
+
+    mean = 0.5 * (points[0] + points[-1])
+    return tuple(mean + spread * (point - mean) for point in points)
+
+
+def transit_frequency_distributions(config: TransitSiouxFallsConfig) -> tuple:
+    """Trip-frequency distributions of the low and the high segment."""
+
+    low = _spread(config.low_frequency_trips_per_month, config.frequency_spread)
+    high = _spread(config.high_frequency_trips_per_month, config.frequency_spread)
+    if config.frequency_spread == 0:
+        return tuple(DiscreteDemandDistribution([points[0]], [1.0]) for points in (low, high))
+    return UniformDemandDistribution(*low), TriangularDemandDistribution(*high)
 
 
 DEFAULT_TRANSIT_CONFIG = TransitSiouxFallsConfig()
@@ -379,7 +404,10 @@ def transit_menu_bounds(oracles, config: TransitSiouxFallsConfig) -> tuple[float
     can use: the most road links on a fastest road path, plus the car pickup.
     """
 
-    highest = max(config.low_frequency_trips_per_month[-1], config.high_frequency_trips_per_month[-1])
+    highest = max(
+        _spread(points, config.frequency_spread)[-1]
+        for points in (config.low_frequency_trips_per_month, config.high_frequency_trips_per_month)
+    )
     zero = np.zeros(len(config.mode_names))
     price_cap = max(float(oracle.value(highest, zero)) for oracle in oracles)
     roads = build_sioux_falls_graph()
@@ -406,16 +434,13 @@ def build_transit_problem(
     pairs = transit_od_pairs()
     total = sum(flow for flow, _, _ in pairs)
     weights, oracles, distributions = [], [], []
+    segment_distributions = transit_frequency_distributions(config)
     for flow, origin, destination in pairs:
         for segment, share in enumerate(config.segment_shares):
             oracle = cached[origin, destination, segment]
             weights.append(share * flow / total)
             oracles.append((oracle, oracle, oracle))
-            distributions.append(
-                UniformDemandDistribution(*config.low_frequency_trips_per_month)
-                if segment == 0
-                else TriangularDemandDistribution(*config.high_frequency_trips_per_month)
-            )
+            distributions.append(segment_distributions[segment])
     price_cap, allowance_cap = (
         transit_menu_bounds(cached.values(), config)
         if config.bounded_menu_domain

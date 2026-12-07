@@ -16,6 +16,7 @@ for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECL
 import argparse
 import json
 import signal
+from dataclasses import replace
 from multiprocessing import Pool
 from pathlib import Path
 from time import perf_counter
@@ -23,6 +24,7 @@ from time import perf_counter
 import numpy as np
 
 from maas_bundle.benchmarks.regional_ccp import CcpRegionalSolver
+from maas_bundle.design.menu import BundleMenu
 from maas_bundle.design.primal import solve_primal
 from maas_bundle.design.revival import effective_counts, revival_candidates
 from maas_bundle.examples.sioux_falls_transit import (
@@ -106,7 +108,10 @@ def run_start(job):
     start, seed, args = job
     global PROBLEM
     if PROBLEM is None:
-        PROBLEM = build_transit_problem(oracle_cache_path=args.oracle_cache, config=CONFIG)
+        PROBLEM = build_transit_problem(
+            oracle_cache_path=args.oracle_cache,
+            config=replace(CONFIG, frequency_spread=args.frequency_spread),
+        )
     problem = PROBLEM
     path = Path(args.output_dir) / f"start_{start:03d}.json"
     started = perf_counter()
@@ -119,7 +124,17 @@ def run_start(job):
     signal.alarm(args.wall_seconds)
     best = None
     try:
-        menu = initial_menu(problem, start, seed, args.require_subscribers)
+        if args.initial_menus_from:
+            # Same initial menu as the run in that folder, whatever the model here.
+            source = json.loads(
+                (Path(args.initial_menus_from) / f"start_{start:03d}.json").read_text()
+            )
+            menu = BundleMenu(
+                prices=np.asarray(source["initial_prices"]),
+                allowances=np.asarray(source["initial_allowances"]),
+            )
+        else:
+            menu = initial_menu(problem, start, seed, args.require_subscribers)
         response, counts = counts_of(problem, menu)
         payload.update(
             initial_profit=float(response.total_profit),
@@ -196,10 +211,24 @@ def main():
         help="start each restricted problem with all travelers tied at the smallest slack",
     )
     parser.add_argument("--require-subscribers", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument(
+        "--frequency-spread", type=float, default=1.0,
+        help="scale of the trip-frequency distributions about their means; 0 is deterministic",
+    )
+    parser.add_argument(
+        "--initial-menus-from", default=None,
+        help="folder of an earlier run whose initial menus are reused start by start",
+    )
     args = parser.parse_args()
     Path(args.output_dir).mkdir(parents=True, exist_ok=True)
     (Path(args.output_dir) / "settings.json").write_text(
-        json.dumps({"arguments": vars(args), "experiment": CONFIG.metadata()}, indent=1) + "\n"
+        json.dumps(
+            {
+                "arguments": vars(args),
+                "experiment": replace(CONFIG, frequency_spread=args.frequency_spread).metadata(),
+            },
+            indent=1,
+        ) + "\n"
     )
     # Start k > 1 uses seed + k - 2, as in run-sioux-falls-multistart.py.
     jobs = [(start, None if start == 1 else args.seed + start - 2, args) for start in args.starts]
