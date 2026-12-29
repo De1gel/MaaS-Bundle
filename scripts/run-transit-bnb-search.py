@@ -6,6 +6,9 @@ constraint generation is solved by the HiGHS spatial branch-and-bound of
 refine-regional-global-bounds.py, to an absolute gap or a time limit. The menu the
 generation hands to the solver is feasible for the restricted problem, so the BnB
 takes it as its incumbent as it stands: its lower bound never starts from zero.
+Each node LP has its own short time limit, because a single stalled LP otherwise
+uses up the whole budget of the call. A node whose branching box has collapsed is
+split on the other bundle instead of ending the search.
 
 Besides start_NNN.json, bnb_calls/start_NNN.json records every BnB call: lower and
 upper bound, gap, nodes, seconds, and the assignment it belongs to.
@@ -21,14 +24,17 @@ for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECL
 
 import argparse
 import hashlib
+import heapq
 import importlib.util
 import json
 from dataclasses import dataclass, replace
+from itertools import product
 from multiprocessing import Pool
 from pathlib import Path
 from time import perf_counter
 
 import numpy as np
+from scipy.optimize import linprog
 
 from maas_bundle.design.regional import RegionalSolveResult, RegionalSolveStatus
 from maas_bundle.design.tolerances import DEFAULT_COST_TOLERANCE, DEFAULT_PROFIT_TOLERANCE
@@ -44,6 +50,55 @@ def load(name):
 REVIVAL = load("run-transit-revival")
 GLOBAL = load("refine-regional-global-bounds")
 CALLS = []
+PRICE_WINDOW_TOLERANCE = DEFAULT_COST_TOLERANCE
+
+
+def profile_two_prices(g0, g1, g2, choices, price_caps):
+    """profile_two_prices of verify-selected-nlps.py with the feasibility tolerance.
+
+    The original accepts a price pair only if its window is consistent to 1e-9. At a
+    tie the window has zero width, and roundoff of that size rejects menus that are
+    feasible to the 1e-7 the BnB requires of a menu right afterwards.
+    """
+
+    tolerance = PRICE_WINDOW_TOLERANCE
+    shape = (g1.shape[1], g2.shape[1])
+    low1, low2 = np.zeros(shape), np.zeros(shape)
+    up1, up2 = np.full(shape, price_caps[0]), np.full(shape, price_caps[1])
+    low_delta, up_delta = np.zeros(shape), np.full(shape, np.inf)
+    for traveler, b, a in choices:
+        values = [g0[traveler], g1[traveler, :, None], g2[traveler, None, :]]
+        rhs = values[a] - values[b]
+        if (b, a) == (1, 0):
+            up1 = np.minimum(up1, rhs)
+        elif (b, a) == (2, 0):
+            up2 = np.minimum(up2, rhs)
+        elif (b, a) == (0, 1):
+            low1 = np.maximum(low1, -rhs)
+        elif (b, a) == (0, 2):
+            low2 = np.maximum(low2, -rhs)
+        elif (b, a) == (1, 2):
+            low_delta = np.maximum(low_delta, -rhs)
+        elif (b, a) == (2, 1):
+            up_delta = np.minimum(up_delta, rhs)
+        else:
+            raise ValueError((b, a))
+    with np.errstate(invalid="ignore"):
+        p1 = np.minimum(up1, up2 - low_delta)
+        p2 = np.minimum(up2, up1 + up_delta)
+        feasible = (
+            np.isfinite(p1)
+            & np.isfinite(p2)
+            & (p1 >= low1 - tolerance)
+            & (p2 >= low2 - tolerance)
+            & (p2 - p1 >= low_delta - tolerance)
+            & (p2 - p1 <= up_delta + tolerance)
+        )
+    return p1, p2, feasible
+
+
+# The BnB reaches the function through this helper module.
+GLOBAL._H.profile_two_prices = profile_two_prices
 
 
 class SeededSpatialSearch(GLOBAL.HighsSpatialSearch):
@@ -52,15 +107,150 @@ class SeededSpatialSearch(GLOBAL.HighsSpatialSearch):
     The base class keeps only the allowances of a seed and recomputes its prices,
     with a price window tested to 1e-9. A seed that sits on a tie has a window of
     zero width and is rejected there, which leaves the lower bound at zero.
+
+    The base class also gives every node LP the whole remaining time of the call.
+    The dual simplex sometimes stalls on one LP until that limit. Here an LP gets
+    lp_seconds; a stalled LP is retried once by interior point, and if that fails
+    too the node keeps its inherited bound and is branched as usual.
+
+    The base class branches only inside the box of one bundle and ends the whole
+    search when that box has no width left. Here such a node is split along the
+    widest side of either bundle, and retired only when its box is a point.
     """
 
-    def __init__(self, regional, seeds, *, seed_tolerance, **options):
+    def __init__(self, regional, seeds, *, seed_tolerance, lp_seconds, **options):
         self.seed_menus = {
             np.asarray(seed.allowances[1:], dtype=float).tobytes(): seed for seed in seeds
         }
         self.seed_tolerance = seed_tolerance
-        self.seeds_accepted = 0
+        self.lp_seconds = lp_seconds
+        self.lp_stalls = self.lp_stalls_unresolved = 0
+        self.fallback_branches = self.collapsed_nodes = 0
         super().__init__(regional, seeds, **options)
+        self.seed_lower_bound = float(self.best_value)
+
+    def solve_lp(self, cost, matrix, limits, equalities, eq_rhs, low, high, deadline):
+        capped = min(deadline, perf_counter() + self.lp_seconds)
+        result = super().solve_lp(cost, matrix, limits, equalities, eq_rhs, low, high, capped)
+        if result.status == 1 and perf_counter() < deadline:
+            self.lp_stalls += 1
+            result = linprog(
+                -cost,
+                A_ub=matrix,
+                b_ub=limits,
+                A_eq=equalities,
+                b_eq=eq_rhs,
+                bounds=np.column_stack((low, high)),
+                method="highs-ipm",
+                options={
+                    "time_limit": max(0.001, min(deadline - perf_counter(), self.lp_seconds)),
+                    "primal_feasibility_tolerance": 1e-9,
+                    "dual_feasibility_tolerance": 1e-9,
+                },
+            )
+            if not result.success:
+                self.lp_stalls_unresolved += 1
+        return result
+
+    def branching(self, lo, hi, point, bundle, traveler):
+        """Return (bundle row, mode column, split value), or None for a point box."""
+
+        row = bundle - 1
+        widths = hi[row] - lo[row]
+        if traveler is None:
+            variation = np.ones_like(widths)
+        else:
+            grads = np.array(
+                [
+                    self.evaluate(traveler, bundle, v)[1]
+                    for v in product(*zip(lo[row], hi[row], strict=True))
+                ]
+            )
+            variation = np.ptp(grads, axis=0)
+        fraction = np.divide(
+            point[row] - lo[row], widths, out=np.zeros_like(widths), where=widths > 0
+        )
+        scores = widths * np.maximum(variation, 1e-8) * np.maximum(fraction * (1 - fraction), 1e-4)
+        column = int(np.argmax(scores))
+        if widths[column] <= 1e-10:
+            sides = hi - lo
+            row, column = (int(v) for v in np.unravel_index(np.argmax(sides), sides.shape))
+            if sides[row, column] <= 1e-10:
+                return None
+            self.fallback_branches += 1
+        width = hi[row, column] - lo[row, column]
+        split = float(
+            np.clip(
+                point[row, column], lo[row, column] + 0.01 * width, hi[row, column] - 0.01 * width
+            )
+        )
+        return row, column, split
+
+    def run(self):
+        """The search loop of the base class with the branching rule above."""
+
+        pad = GLOBAL.PAD
+        started = perf_counter()
+        deadline = started + self.seconds
+        root_gross = float(self.regional.bundle_demand @ self.caps)
+        heap = [(-root_gross, 0, self.root_lower, self.root_upper)]
+        counter, nodes, retired = 0, 0, self.best_value
+        status = "time_limit"
+        while heap and perf_counter() < deadline:
+            neg_upper, _, lo, hi = heapq.heappop(heap)
+            inherited = -neg_upper
+            if inherited <= self.best_value + self.target_gap:
+                retired = max(retired, inherited)
+                continue
+            tightened = self.tighten(lo, hi)
+            if tightened is None:
+                retired = max(retired, self.best_value + pad)
+                continue
+            hi = tightened
+            bound, point, bundle, traveler = self.solve_box(lo, hi, inherited, deadline)
+            nodes += 1
+            if np.isneginf(bound):
+                pass
+            elif bound <= self.best_value + self.target_gap:
+                retired = max(retired, bound)
+            else:
+                choice = self.branching(lo, hi, point, bundle, traveler)
+                if choice is None:
+                    retired = max(retired, bound)
+                    self.collapsed_nodes += 1
+                else:
+                    row, column, split = choice
+                    for side in (0, 1):
+                        child_lo, child_hi = lo.copy(), hi.copy()
+                        if side:
+                            child_lo[row, column] = split
+                        else:
+                            child_hi[row, column] = split
+                        counter += 1
+                        heapq.heappush(heap, (-bound, counter, child_lo, child_hi))
+            upper = max(self.best_value, retired, -heap[0][0] if heap else -np.inf)
+            if upper - self.best_value <= self.target_gap:
+                status = "gap_closed"
+                break
+        upper = max(self.best_value, retired, -heap[0][0] if heap else -np.inf)
+        if status != "gap_closed" and not heap:
+            status = (
+                "gap_closed"
+                if upper - self.best_value <= self.target_gap
+                else "exhausted_with_retired_nodes"
+            )
+        return {
+            "status": status,
+            "seconds": perf_counter() - started,
+            "lower_bound": self.best_value,
+            "upper_bound": upper,
+            "absolute_gap": upper - self.best_value,
+            "target_absolute_gap": self.target_gap,
+            "certified_to_requested_gap": upper - self.best_value <= self.target_gap,
+            "nodes": nodes,
+            "open_nodes": len(heap),
+            "oracle_evaluations": self.count_evaluations,
+        }
 
     def profile(self, eps):
         super().profile(eps)
@@ -72,7 +262,6 @@ class SeededSpatialSearch(GLOBAL.HighsSpatialSearch):
             value = float(self.regional.profit(vector))
             if value > self.best_value:
                 self.best_value, self.best_menu = value, seed
-                self.seeds_accepted += 1
 
 
 @dataclass(frozen=True)
@@ -87,6 +276,7 @@ class BnbRegionalSolver:
 
     seconds: float = 120.0
     gap: float = 1e-3
+    lp_seconds: float = 1.0
     feasibility_tolerance: float = DEFAULT_COST_TOLERANCE
     optimality_tolerance: float = 1e-5
     active_set_tolerance: float = 1e-4
@@ -117,6 +307,7 @@ class BnbRegionalSolver:
                 regional_problem,
                 [initial_menu],
                 seed_tolerance=self.feasibility_tolerance,
+                lp_seconds=self.lp_seconds,
                 seconds=self.seconds,
                 gap=self.gap,
             )
@@ -129,7 +320,12 @@ class BnbRegionalSolver:
                 absolute_gap=float(result["absolute_gap"]),
                 gap_closed=bool(result["certified_to_requested_gap"]),
                 nodes=nodes,
-                seed_accepted=bool(search.seeds_accepted),
+                seed_lower_bound=search.seed_lower_bound,
+                lp_stalls=search.lp_stalls,
+                lp_stalls_unresolved=search.lp_stalls_unresolved,
+                fallback_branches=search.fallback_branches,
+                collapsed_nodes=search.collapsed_nodes,
+                open_nodes=int(result["open_nodes"]),
             )
             message = (
                 f"{result['status']}; upper bound {result['upper_bound']:.9g}; "
@@ -188,7 +384,7 @@ def run_start(job):
         return start
     # run-transit-revival.py builds its solver by this name; give it the BnB.
     REVIVAL.CcpRegionalSolver = lambda outer_iterations: BnbRegionalSolver(
-        seconds=args.bnb_seconds, gap=args.bnb_gap
+        seconds=args.bnb_seconds, gap=args.bnb_gap, lp_seconds=args.bnb_lp_seconds
     )
     CALLS.clear()
     REVIVAL.run_start(job)
@@ -208,6 +404,7 @@ def main():
     parser.add_argument("--max-regions", type=int, default=100)
     parser.add_argument("--bnb-seconds", type=float, default=120.0)
     parser.add_argument("--bnb-gap", type=float, default=1e-3)
+    parser.add_argument("--bnb-lp-seconds", type=float, default=1.0)
     parser.add_argument("--revive", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--revival-rounds", type=int, default=3)
     parser.add_argument("--revival-trials", type=int, default=3)
