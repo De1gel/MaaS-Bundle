@@ -37,7 +37,7 @@ import numpy as np
 from scipy.optimize import linprog
 
 from maas_bundle.design.regional import RegionalSolveResult, RegionalSolveStatus
-from maas_bundle.design.tolerances import DEFAULT_COST_TOLERANCE, DEFAULT_PROFIT_TOLERANCE
+from maas_bundle.design.tolerances import DEFAULT_COST_TOLERANCE
 
 
 def load(name):
@@ -280,8 +280,16 @@ class BnbRegionalSolver:
     feasibility_tolerance: float = DEFAULT_COST_TOLERANCE
     optimality_tolerance: float = 1e-5
     active_set_tolerance: float = 1e-4
-    objective_tolerance: float = DEFAULT_PROFIT_TOLERANCE
     check_kkt: bool = False
+
+    @property
+    def objective_tolerance(self) -> float:
+        """Loss up to which solve_fixed_assignment keeps the region's starting menu.
+
+        The BnB stops within ``gap`` of the optimum, so its menu can fall below the
+        starting menu of the region by that much; the starting menu is then kept.
+        """
+        return self.gap
 
     @property
     def name(self) -> str:
